@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -22,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.pickleballscoreboard.R
 import com.example.pickleballscoreboard.ble.BoardBrightness
+import com.example.pickleballscoreboard.ble.GameActionGuard
 import com.example.pickleballscoreboard.ble.LedColor
 import com.example.pickleballscoreboard.ble.parseStatePayload
 import org.junit.Assert.assertEquals
@@ -41,13 +43,19 @@ class ScoreboardScreenTest {
     private val brightness = mutableStateOf<BoardBrightness?>(BoardBrightness(1, 4))
     private val ledColor = mutableStateOf<LedColor?>(LedColor.White)
     private val fontScale = mutableFloatStateOf(1f)
+    private val brightnessTarget = mutableStateOf<Int?>(null)
+    private val gameActions = GameActionGuard().apply { report(displayed.value) }
     private val events = mutableListOf<String>()
 
     private fun text(value: String) = compose.onNodeWithText(value)
 
     private fun key(description: String) = compose.onNodeWithContentDescription(description)
 
-    private fun update(payload: String) = compose.runOnIdle { displayed.value = checkNotNull(parseStatePayload(payload)) }
+    private fun update(payload: String) = compose.runOnIdle {
+        displayed.value = checkNotNull(parseStatePayload(payload))
+        gameActions.report(displayed.value)
+        status.value = status.value.copy(gameActionPending = !gameActions.canReset)
+    }
 
     private fun show() {
         compose.setContent {
@@ -59,8 +67,14 @@ class ScoreboardScreenTest {
                             displayed.value,
                             status.value,
                             onDisconnect = { events.add("disconnect") },
-                            onCommand = { events.add(it.wire) },
+                            onCommand = {
+                                if (gameActions.accept(it)) {
+                                    events.add(it.wire)
+                                    status.value = status.value.copy(gameActionPending = !gameActions.canReset)
+                                }
+                            },
                             brightness = brightness.value,
+                            brightnessTarget = brightnessTarget.value,
                             onBrightness = { events.add(if (it > 0) "brighter" else "dimmer") },
                             color = ledColor.value,
                             onColor = { events.add(it.wire) },
@@ -242,6 +256,44 @@ class ScoreboardScreenTest {
         text("Doubles").performClick()
         text("Reset to 0–0").performClick()
         compose.runOnIdle { assertEquals(listOf("E", "U", "0S", "0D"), events) }
+    }
+
+    @Test
+    fun staleEndedSnapshotCannotResumeAfterReset() {
+        show()
+        update("7,5,L,1,1,D,1")
+        text("Reset").performClick()
+        text("Reset to 0–0").performClick()
+        update("7,5,L,1,1,D,1")
+        text("Board").performClick()
+        text("Resume").assertIsNotEnabled()
+        compose.runOnIdle { assertEquals(listOf("0D"), events) }
+    }
+
+    @Test
+    fun pendingIntentChangesAvailableDirectionButNotReportedMeter() {
+        show()
+        compose.runOnIdle { brightnessTarget.value = 2 }
+        key("Dimmer").assertIsEnabled()
+        key("Brightness 1 of 4").assertIsDisplayed()
+        compose.runOnIdle {
+            brightness.value = BoardBrightness(4, 4)
+            brightnessTarget.value = 3
+        }
+        key("Brighter").assertIsEnabled()
+        key("Brightness 4 of 4").assertIsDisplayed()
+    }
+
+    @Test
+    fun confirmedScoreAndServeHaveLiveSemantics() {
+        show()
+        val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+        key("Left plus").performClick()
+        compose.runOnIdle { status.value = status.value.copy(pendingWrites = 0) }
+        key("Left score 7").assert(polite)
+        update("8,5,R,1,0,D,1")
+        key("Left score 8").assert(polite)
+        key("Serving right team, server 1. Change serve").assert(polite)
     }
 
     @Test

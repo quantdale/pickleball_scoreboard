@@ -6,6 +6,7 @@ internal enum class ConnectionPhase(
 ) {
     Disconnected("Disconnected"),
     Scanning("Scanning"),
+    ScanResults("Boards found"),
     Connecting("Connecting"),
     Synchronizing("Synchronizing"),
     Ready("Live"),
@@ -19,6 +20,7 @@ internal data class ControllerStatus(
     val phase: ConnectionPhase = ConnectionPhase.Disconnected,
     val detail: String? = null,
     val pendingWrites: Int = 0,
+    val gameActionPending: Boolean = false,
 ) {
     val ready: Boolean get() = phase == ConnectionPhase.Ready
     val transportText: String get() =

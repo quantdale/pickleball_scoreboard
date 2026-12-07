@@ -51,7 +51,10 @@ public pre-OTA baseline directory, not a freshly rebuilt substitute.
 ## Android
 
 Install JDK 17 and Android SDK Platform 35. The repository uses Gradle 8.9,
-AGP 8.5.1 and Kotlin 1.9.25; versions are pinned in the wrapper and app build.
+AGP 8.6.1 and Kotlin 1.9.25; versions are pinned in the wrapper and app build.
+The release runtime graph is locked. On an intentional dependency update, run
+`bash ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --write-locks`
+from `android/`, and review the resulting `app/gradle.lockfile` with the change.
 Use the SDK from Android Studio or set `ANDROID_HOME` to it.
 
 ```bash

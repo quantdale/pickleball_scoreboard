@@ -8,7 +8,6 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -41,24 +40,24 @@ class BleClient(
 
     private val main = Handler(Looper.getMainLooper())
     private val adapter by lazy { (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter }
-    private var scanner: BluetoothLeScanner? = null
-    private var scanCallback: ScanCallback? = null
-    private var scanDeadline: Runnable? = null
-    private var foundInScan = false
+    // A03: one scan owns one generation; late platform callbacks are ignored.
+    private val scanGeneration = ScanGeneration()
     private var gatt: BluetoothGatt? = null
     private var commandChar: BluetoothGattCharacteristic? = null
     private var stateUuid: UUID? = null
     private val readiness = GattReadiness()
     private val writes = CommandWriteQueue()
+
+    // A01: desired targets are kept apart from the board's confirmed reports.
+    private val intents = SettingIntents(writes)
     private var onStateCallback: ((ScoreboardState) -> Unit)? = null
     private var onErrorCallback: ((String) -> Unit)? = null
     private var onConnectedCallback: (() -> Unit)? = null
     private var onSynchronizingCallback: (() -> Unit)? = null
     private var onPendingWrites: ((Int) -> Unit)? = null
-    private var onBrightnessCallback: ((BoardBrightness) -> Unit)? = null
+    private var onBrightnessCallback: ((BoardBrightness, Int) -> Unit)? = null
     private var onColorCallback: ((LedColor) -> Unit)? = null
     private var brightness: BoardBrightness? = null
-    private var requestedBrightness: Int? = null
     private var color: LedColor? = null
     private var syncDeadline: Runnable? = null
     private var writeDeadline: Runnable? = null
@@ -75,83 +74,54 @@ class BleClient(
 
     fun startScan(
         onFound: (BluetoothDevice) -> Unit,
-        onError: (String) -> Unit,
+        onFinished: (String?) -> Unit,
     ) {
         stopScan()
         if (!hasPermissions()) {
-            onError("Missing BLE permissions")
+            onFinished("Missing BLE permissions")
             return
         }
-        val callback =
-            object : ScanCallback() {
-                override fun onScanResult(
-                    callbackType: Int,
-                    result: ScanResult?,
-                ) {
+        try {
+            val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner
+            if (scanner == null) {
+                onFinished("Bluetooth is unavailable or disabled")
+                return
+            }
+            lateinit var scan: ScanGeneration.Scan
+            val callback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult?) {
                     val device = result?.device ?: return
                     val name = result.scanRecord?.deviceName
                     if (name == DEVICE_NAME || name == null) {
-                        main.post {
-                            if (scanCallback === this) {
-                                foundInScan = true
-                                onFound(device)
-                            }
-                        }
+                        main.post { if (scanGeneration.record(scan)) onFound(device) }
                     }
                 }
 
                 override fun onScanFailed(errorCode: Int) {
-                    main.post {
-                        if (scanCallback === this) {
-                            stopScan()
-                            onError("Scan failed: $errorCode")
-                        }
-                    }
+                    main.post { if (scanGeneration.stop(scan) != null) onFinished("Scan failed: $errorCode") }
                 }
             }
-        try {
-            // Spec 02 §§6–7: permission may be revoked after the initial check.
-            if (adapter?.isEnabled != true) {
-                onError("Bluetooth is unavailable or disabled")
-                return
+            val deadline = Runnable {
+                val stopped = scanGeneration.stop(scan) ?: return@Runnable
+                onFinished(stopped.error ?: if (scan.found) null else "No PickleScore board found")
             }
-            scanner = adapter?.bluetoothLeScanner
-            if (scanner == null) {
-                onError("BLE scanner unavailable")
-                return
+            scan = scanGeneration.start {
+                main.removeCallbacks(deadline)
+                scanner.stopScan(callback)
             }
-            foundInScan = false
-            scanCallback = callback
             val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
-            scanner?.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
-            val deadline =
-                Runnable {
-                    if (scanCallback === callback) {
-                        val anyFound = foundInScan
-                        stopScan()
-                        if (!anyFound) onError("No PickleScore board found")
-                    }
-                }
-            scanDeadline = deadline
+            scanner.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
             main.postDelayed(deadline, SCAN_TIMEOUT_MS)
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
             stopScan()
-            onError("BLE scan permission denied")
+            onFinished("BLE scan permission denied")
+        } catch (_: IllegalStateException) {
+            stopScan()
+            onFinished("Bluetooth is unavailable or disabled")
         }
     }
 
-    fun stopScan() {
-        scanDeadline?.let(main::removeCallbacks)
-        scanDeadline = null
-        foundInScan = false
-        try {
-            scanCallback?.let { scanner?.stopScan(it) }
-        } catch (_: SecurityException) {
-            // permission revoked
-        }
-        scanCallback = null
-        scanner = null
-    }
+    fun stopScan(): String? = scanGeneration.stop()?.error
 
     fun connect(
         device: BluetoothDevice,
@@ -160,7 +130,7 @@ class BleClient(
         onConnected: () -> Unit,
         onSynchronizing: () -> Unit,
         onPendingWrites: (Int) -> Unit,
-        onBrightness: (BoardBrightness) -> Unit,
+        onBrightness: (BoardBrightness, Int) -> Unit,
         onColor: (LedColor) -> Unit,
     ) {
         // Spec 02 Sections 6–7: a permission change must not leave the old scan/session active.
@@ -204,8 +174,8 @@ class BleClient(
         stateUuid = null
         readiness.clear()
         writes.clear()
+        intents.clear()
         brightness = null
-        requestedBrightness = null
         color = null
         clearSyncDeadline()
         clearWriteDeadline()
@@ -252,32 +222,22 @@ class BleClient(
     }
 
     // Spec 02 §§4–6: one coalesced write behind any scoring; the board's report is shown.
+    // A01: the step starts from the newest accepted intent, never from a possibly stale
+    // report, and an accepted target is not discarded by a reselected older value.
     fun adjustBrightness(delta: Int) {
         val reported = brightness ?: return
         if (gatt == null || !readiness.ready) return
-        val level = stepBrightness(reported, requestedBrightness, delta) ?: return
-        if (level == reported.level && !writes.settingInFlight('B')) {
-            if (writes.cancelUnsentSetting('B')) onPendingWrites?.invoke(writes.size)
-            requestedBrightness = null
-            return
-        }
-        requestedBrightness = level
-        offerSetting(brightnessWire(level))
+        if (!intents.step(reported, delta)) return
+        onBrightnessCallback?.invoke(reported, intents.effectiveLevel(reported))
+        onPendingWrites?.invoke(writes.size)
+        pumpWrite()
     }
 
     // Spec 02 §§4–6: the newest choice wins; the board's report selects the swatch.
     fun selectColor(choice: LedColor) {
         val reported = color ?: return
         if (gatt == null || !readiness.ready) return
-        if (choice == reported && !writes.settingInFlight('K')) {
-            if (writes.cancelUnsentSetting('K')) onPendingWrites?.invoke(writes.size)
-            return
-        }
-        offerSetting(choice.wire)
-    }
-
-    private fun offerSetting(wire: String) {
-        writes.offerSetting(wire.toByteArray(Charsets.US_ASCII))
+        if (!intents.select(reported, choice)) return
         onPendingWrites?.invoke(writes.size)
         pumpWrite()
     }
@@ -298,6 +258,7 @@ class BleClient(
                 fail(connection, "Command write could not start")
                 return
             }
+            intents.submitted(value)
             // A missing platform callback must not stall the FIFO or cause a retry.
             val deadline = Runnable { fail(connection, "Command response timed out") }
             writeDeadline = deadline
@@ -416,15 +377,16 @@ class BleClient(
                     val state = parseStatePayload(payload)
                     if (state == null) {
                         // Spec 02 §5a: display settings share this stream; they never gate readiness.
+                        // A01: a report retires only the intent it confirms, so a stale report
+                        // cannot discard a newer accepted target.
                         parseBrightnessPayload(payload)?.let {
                             brightness = it
-                            if (!writes.settingPending('B') && it.level == requestedBrightness) {
-                                requestedBrightness = null
-                            }
-                            onBrightnessCallback?.invoke(it)
+                            intents.report(it)
+                            onBrightnessCallback?.invoke(it, intents.effectiveLevel(it))
                         }
                         parseColorPayload(payload)?.let {
                             color = it
+                            intents.report(it)
                             onColorCallback?.invoke(it)
                         }
                         return@post

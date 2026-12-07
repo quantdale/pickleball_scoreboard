@@ -84,6 +84,7 @@ internal fun ScoreboardScreen(
     onDisconnect: () -> Unit,
     onCommand: (BoardCommand) -> Unit,
     brightness: BoardBrightness? = null,
+    brightnessTarget: Int? = null,
     onBrightness: (Int) -> Unit = {},
     color: LedColor? = null,
     onColor: (LedColor) -> Unit = {},
@@ -121,8 +122,9 @@ internal fun ScoreboardScreen(
                 }
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     // Keep the long label on one line on compact screens without raising the footer.
-                    val compact = (brightness != null || color != null) &&
-                        maxWidth < 610.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                    val compact =
+                        (brightness != null || color != null) &&
+                            maxWidth < 610.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
                     Row(
                         Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -137,11 +139,15 @@ internal fun ScoreboardScreen(
                             fillHeight = true,
                             compact = compact,
                         )
-                        brightness?.let { BrightnessControl(it, compact, onBrightness) }
+                        brightness?.let { BrightnessControl(it, brightnessTarget ?: it.level, compact, onBrightness) }
                         color?.let { ColorControl(it, compact, onColor) }
                         CourtKey(
-                            "Reset", { dialog = Dialog.Reset }, Modifier.weight(1f).fillMaxHeight(),
-                            fillHeight = true, compact = compact,
+                            "Reset",
+                            { dialog = Dialog.Reset },
+                            Modifier.weight(1f).fillMaxHeight(),
+                            enabled = !status.gameActionPending,
+                            fillHeight = true,
+                            compact = compact,
                         )
                     }
                 }
@@ -205,8 +211,6 @@ private fun Header(
     onResume: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    // Spec 01 §6: a second Undo before the board reports Resume could undo a real input.
-    var resumeSent by remember(live) { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Give scoring status and the LED preview priority over the wordmark.
         val showTitle = maxWidth >= 590.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -241,13 +245,12 @@ private fun Header(
                     if (live != null) {
                         HorizontalDivider(color = Rim)
                         if (live.gameEnded) {
-                            DropdownMenuItem(text = { Text("Resume") }, enabled = live.canUndo && !resumeSent, onClick = {
+                            DropdownMenuItem(text = { Text("Resume") }, enabled = live.canUndo && !status.gameActionPending, onClick = {
                                 menu = false
-                                resumeSent = true
                                 onResume()
                             })
                         } else {
-                            DropdownMenuItem(text = { Text("End Game") }, onClick = {
+                            DropdownMenuItem(text = { Text("End Game") }, enabled = !status.gameActionPending, onClick = {
                                 menu = false
                                 onEnd()
                             })
@@ -311,6 +314,7 @@ private fun StatusChip(
 @Composable
 private fun BrightnessControl(
     brightness: BoardBrightness,
+    effectiveLevel: Int,
     compact: Boolean,
     onStep: (Int) -> Unit,
 ) {
@@ -319,12 +323,12 @@ private fun BrightnessControl(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BrightnessKey("Dimmer", CourtMark.Minus, brightness.level > 1) { onStep(-1) }
+        BrightnessKey("Dimmer", CourtMark.Minus, effectiveLevel > 1) { onStep(-1) }
         Column(Modifier.padding(bottom = CourtKeyDepth), horizontalAlignment = Alignment.CenterHorizontally) {
             CourtKeyLabel("Brightness", Ink, if (compact) 12 else 14)
             BrightnessMeter(brightness)
         }
-        BrightnessKey("Brighter", CourtMark.Plus, brightness.level < brightness.maxLevel) { onStep(1) }
+        BrightnessKey("Brighter", CourtMark.Plus, effectiveLevel < brightness.maxLevel) { onStep(1) }
     }
 }
 
@@ -349,9 +353,7 @@ private fun BrightnessKey(
 
 // Rising bars, one per level the board allows; lit up to the reported level.
 @Composable
-private fun BrightnessMeter(
-    brightness: BoardBrightness,
-) {
+private fun BrightnessMeter(brightness: BoardBrightness) {
     val count = brightness.maxLevel
     Canvas(
         Modifier
@@ -422,7 +424,11 @@ private fun ColorControl(
 }
 
 @Composable
-private fun ColorSwatch(color: LedColor, ink: Color, modifier: Modifier) {
+private fun ColorSwatch(
+    color: LedColor,
+    ink: Color,
+    modifier: Modifier,
+) {
     Box(modifier.background(Color(color.argb), CircleShape).border(1.dp, ink, CircleShape))
 }
 
@@ -499,7 +505,14 @@ private fun ScoreReadout(
     name: String,
     modifier: Modifier,
 ) {
-    BoxWithConstraints(modifier.semantics { contentDescription = "$name score $score" }, contentAlignment = Alignment.Center) {
+    BoxWithConstraints(
+        // A05: a confirmed board report is announced even while focus stays on a key.
+        modifier.semantics {
+            contentDescription = "$name score $score"
+            liveRegion = LiveRegionMode.Polite
+        },
+        contentAlignment = Alignment.Center,
+    ) {
         // Fixed visual size: the readout is a display, not body text, so ignore font scale.
         val size = minOf(maxHeight * 0.9f, maxWidth / 1.3f)
         val fontSize = with(LocalDensity.current) { size.toSp() }
@@ -526,7 +539,17 @@ private fun ServeButton(
 ) {
     val side = if (live.servingSide == Side.LEFT) "left" else "right"
     val server = if (live.gameMode == GameMode.DOUBLES) ", server ${live.serverNumber}" else ""
-    PressKey("Serving $side team$server. Change serve", onClick, modifier.testTag("serve"), enabled, Teal, TealEdge, Chalk) { ink ->
+    // A05: the confirmed serve position is announced even while focus stays on the key.
+    val description = "Serving $side team$server. Change serve"
+    PressKey(
+        description,
+        onClick,
+        modifier.testTag("serve").semantics { liveRegion = LiveRegionMode.Polite },
+        enabled,
+        Teal,
+        TealEdge,
+        Chalk,
+    ) { ink ->
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ServeArrows(live.servingSide, live.arrowCount, if (enabled) Lemon else ink, Modifier.fillMaxWidth().weight(1f, fill = false))
             if (live.gameEnded) Text("Game over", color = Ink, fontWeight = FontWeight.Black, fontSize = 20.sp)

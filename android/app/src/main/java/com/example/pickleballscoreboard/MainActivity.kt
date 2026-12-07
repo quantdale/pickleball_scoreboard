@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.example.pickleballscoreboard.ble.BleClient
 import com.example.pickleballscoreboard.ble.BoardBrightness
 import com.example.pickleballscoreboard.ble.BoardCommand
+import com.example.pickleballscoreboard.ble.GameActionGuard
 import com.example.pickleballscoreboard.ble.LedColor
 import com.example.pickleballscoreboard.state.ScoreboardState
 import com.example.pickleballscoreboard.ui.ConnectionPhase
@@ -66,13 +67,17 @@ private fun PickleballScoreboardApp() {
     var status by remember { mutableStateOf(ControllerStatus()) }
     var state by remember { mutableStateOf<ScoreboardState?>(null) }
     var brightness by remember { mutableStateOf<BoardBrightness?>(null) }
+    var brightnessTarget by remember { mutableStateOf<Int?>(null) }
     var color by remember { mutableStateOf<LedColor?>(null) }
+    // A02: arbitrates End Game, Resume and Reset against the board's authoritative state.
+    val guard = remember { GameActionGuard() }
     val devices = remember { mutableStateListOf<BluetoothDevice>() }
 
     fun error(message: String) {
         state = null
         brightness = null
         color = null
+        guard.clear()
         devices.clear()
         status = ControllerStatus(ConnectionPhase.ReconnectRequired, "$message. Scan again and check the board before scoring.")
     }
@@ -82,8 +87,16 @@ private fun PickleballScoreboardApp() {
         status = ControllerStatus(ConnectionPhase.Scanning, "Select your PickleScore board when it appears.")
         bleClient.startScan(
             onFound = { if (it !in devices) devices.add(it) },
-            onError = ::error,
+            onFinished = { failure ->
+                if (failure == null) status = ControllerStatus(ConnectionPhase.ScanResults) else error(failure)
+            },
         )
+    }
+
+    fun stopScan() {
+        val failure = bleClient.stopScan()
+        if (failure != null) error(failure)
+        else status = ControllerStatus(if (devices.isEmpty()) ConnectionPhase.Disconnected else ConnectionPhase.ScanResults)
     }
 
     val permissionLauncher =
@@ -111,31 +124,42 @@ private fun PickleballScoreboardApp() {
         state = null
         brightness = null
         color = null
+        guard.clear()
         devices.clear()
         status = ControllerStatus()
     }
 
     fun connect(device: BluetoothDevice) {
-        if (status.phase != ConnectionPhase.Scanning) return
+        if (status.phase != ConnectionPhase.Scanning && status.phase != ConnectionPhase.ScanResults) return
         state = null
         brightness = null
         color = null
+        guard.clear()
         status = ControllerStatus(ConnectionPhase.Connecting, "Opening Bluetooth link")
         bleClient.connect(
             device = device,
-            onState = { state = it },
+            onState = {
+                state = it
+                guard.report(it)
+                status = status.copy(gameActionPending = !guard.canReset)
+            },
             onError = ::error,
             onSynchronizing = { status = ControllerStatus(ConnectionPhase.Synchronizing, "Waiting for the board’s score") },
             onConnected = { status = ControllerStatus(ConnectionPhase.Ready) },
             onPendingWrites = { status = status.copy(pendingWrites = it) },
-            onBrightness = { brightness = it },
+            onBrightness = { reported, target ->
+                brightness = reported
+                brightnessTarget = target
+            },
             onColor = { color = it },
         )
         devices.clear()
     }
 
     fun send(command: BoardCommand) {
-        if (status.ready) bleClient.writeCommand(command)
+        if (!status.ready || !guard.accept(command)) return
+        status = status.copy(gameActionPending = !guard.canReset)
+        bleClient.writeCommand(command)
     }
 
     fun adjustBrightness(delta: Int) {
@@ -153,11 +177,12 @@ private fun PickleballScoreboardApp() {
             onDisconnect = ::disconnect,
             onCommand = ::send,
             brightness = brightness,
+            brightnessTarget = brightnessTarget.takeIf { brightness != null },
             onBrightness = ::adjustBrightness,
             color = color,
             onColor = ::selectColor,
         ) {
-            ConnectionActions(status.phase, devices, ::startScan, ::disconnect, ::connect)
+            ConnectionActions(status.phase, devices, ::startScan, ::stopScan, ::connect)
         }
     }
 }
@@ -172,8 +197,11 @@ private fun ConnectionActions(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         when (phase) {
-            ConnectionPhase.Scanning -> {
-                OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Stop scan") }
+            ConnectionPhase.Scanning, ConnectionPhase.ScanResults -> {
+                val scanning = phase == ConnectionPhase.Scanning
+                OutlinedButton(onClick = if (scanning) onStop else onScan, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(if (scanning) "Stop scan" else "Scan again")
+                }
                 for (device in devices) {
                     Button(onClick = { onSelect(device) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                         Text("${boardName(device)} · ${device.address}")

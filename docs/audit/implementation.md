@@ -13,7 +13,7 @@ release signing, physical installation, or production deployment occurred.
 | W2 / F01–F02 | Frozen production firmware unchanged. Successor Manual→Brightness→Color sequencing and per-key storage fixes require explicit successor scope, then spare durability and BLE sync qualification. Pixel fixture expansion is verified separately; it is not evidence for either firmware fix. |
 | W3a / M01, M05, M06 (firmware) | Pending successor authorization: exact runtime partition table, watchdog/rollback failure outcomes, driver scan disposal, browser copy and keyboard/focus tests. No migration or boot/recovery policy change made. |
 | W3b–c / M02–M04, M06 (host) | Host regressions verified: bounded read-only candidate observations, no mutator replay, independent cleanup outcomes, explicit static IPv4 consent, verified 4 MiB create-only backup, and no recursive historical export. Live Windows network, installed bootloader equivalence and spare recovery remain unverified. |
-| W4 / D01–D02 | Supported API 35 build pairing, official wrapper hashes and locked shipping runtime graph. See [dependency record](dependencies.md). An aligned, non-debuggable **unsigned** APK builds. Missing full checksum/advisory/license dispositions, release cert evidence and prior-signed APK upgrade remain Q0/Q5 hold points. |
+| W4 / D01–D02 | Supported API 35 build pairing, official wrapper hashes and locked shipping runtime graph. See [dependency record](dependencies.md). An aligned, non-debuggable **unsigned** APK builds. A fresh detached checkout with a new isolated Gradle home reproduced the same gates and the same unsigned release SHA-256 `782af9fb…1236`, including after an offline `--rerun-tasks` rebuild. Missing full checksum/advisory/license dispositions, release cert evidence and prior-signed APK upgrade remain Q0/Q5 hold points. |
 | W5 / A05, F03, T01 | Confirmed score and serve expose polite live semantics; captured normal and 135% layout on API 35. A 320×240 dp / 200% stress capture clipped the playing controls and header; do not claim support. Actual TalkBack and the physical matrix are unverified. [Logical occupancy](../reports/display-load-analysis.md) corrects the test patterns; it does not certify any level or supply. There are 96 full-pixel fixtures including the missing digit glyphs and bounding patterns. |
 | W6 | Offline source consolidation only. Do not close the qualification matrix or mark historical OpenSpec items done. [Qualification](qualification.md) still governs any promotion. |
 
@@ -24,8 +24,9 @@ release signing, physical installation, or production deployment occurred.
   assembleDebugAndroidTest connectedDebugAndroidTest`: 52 JVM, 16 Compose,
   zero failures or skips. `zipalign -c -v 4` passed on the unsigned APK;
   `aapt dump badging` confirmed package identity, code 12, min 26, target 35,
-  and no `application-debuggable` flag. Screenshots are external evidence,
-  not included in the repository or signed release artifacts.
+  and no `application-debuggable` flag. Hosted CI for this exact head passed both
+  `firmware` and `android`. Screenshots are external evidence, not included in
+  the repository or signed release artifacts.
 - `python -B -m unittest discover -s tools` (104), and
   `python -B -m unittest discover -s scripts -p test_check_ota_build.py` (2)
   passed with mocked devices, filesystem fixtures and no live maintenance.

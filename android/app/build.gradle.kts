@@ -1,5 +1,5 @@
 plugins {
-    id("com.android.application") version "8.5.1"
+    id("com.android.application") version "8.6.1"
     id("org.jetbrains.kotlin.android") version "1.9.25"
 }
 
@@ -48,6 +48,12 @@ android {
     // Share the glyph JSON files with the firmware (Spec 03 Section 6).
     sourceSets["main"].assets.srcDirs("../../shared/display_assets")
     sourceSets["test"].resources.srcDirs("../../shared/display_assets", "../../shared/render_fixtures", "../../shared/scoring_fixtures")
+}
+
+// Lock the shipped runtime graph without tying host-only tools or test variants
+// to a platform-specific resolution. Review the lockfile on dependency updates.
+configurations.configureEach {
+    if (name == "releaseRuntimeClasspath") resolutionStrategy.activateDependencyLocking()
 }
 
 dependencies {

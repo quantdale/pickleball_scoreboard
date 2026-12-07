@@ -98,8 +98,10 @@ below the near-255 values the driver documents for ghosting.
 
 **Physical acceptance (required before relying on any level above 1, and before
 raising the cap).** With the owner's normal protected supply, rated meters
-already fitted safely and the worst-case lit picture (`88 ◀◀ 88`), record the
-5 V branch current, the panel input voltage, and supply and connector
+already fitted safely, exercise the bounding patterns for the approved mount:
+`80 ◀◀ 80` (total occupancy), `55 ◀◀ 55` (peak scan pair), and
+`44 ◀◀ 44` (peak single row). See the [logical analysis](../reports/display-load-analysis.md)
+for ties and limits. Record the 5 V branch current, the panel input voltage, and supply and connector
 temperatures in **White** (the worst case, §3) at every level up to the cap, settled for 10 minutes at the top
 level. Pass if all stay within the supply, wiring and panel ratings with margin,
 and the panels show no flicker, ghosting or new colour fault compared with level

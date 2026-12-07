@@ -253,7 +253,8 @@ def ethernet_probe():
 class WindowsWifi:
     """Reversible one-adapter WLAN session. Call restore even if connect raises."""
 
-    def __init__(self, description=None):
+    def __init__(self, description=None, *, allow_static=False):
+        self.allow_static = allow_static
         self.dll = C.WinDLL("wlanapi.dll")
         H, P, W = C.c_void_p, C.c_void_p, C.c_wchar_p
         signatures = {
@@ -496,7 +497,7 @@ class WindowsWifi:
         stage = "wifi_association_timeout"
         dhcp_deadline = None
         candidates = iter(STATIC_ADDRESSES)
-        static_unavailable = False
+        static_unavailable = None
         while time.monotonic() < deadline:
             now = time.monotonic()
             check = {"seconds": round(now - began, 3)}
@@ -523,7 +524,10 @@ class WindowsWifi:
                     if (not static_unavailable and self.static_address is None and now >= dhcp_deadline
                             and deadline - now >= 10 and stage in ("dhcp_apipa", "dhcp_not_ready")):
                         attempt["dhcpResult"] = stage
-                        static_unavailable = not self.start_static(candidates, current, deadline, attempt)
+                        if not self.allow_static:
+                            static_unavailable = "static_not_authorized"
+                        elif not self.start_static(candidates, current, deadline, attempt):
+                            static_unavailable = "static_permission_required"
                     if stage == "static_duplicate":
                         self.remove_static()
                         self.start_static(candidates, current, deadline, attempt)
@@ -544,9 +548,11 @@ class WindowsWifi:
                 check.update(result=stage, elapsedSeconds=round(time.monotonic() - now, 3))
             time.sleep(min(.5, max(0, deadline - time.monotonic())))
         if static_unavailable and stage in ("dhcp_apipa", "dhcp_not_ready"):
-            stage = "static_permission_required"
-        message = ("No DHCP lease; temporary IPv4 requires a normally elevated Windows terminal"
-                   if stage == "static_permission_required" else stage)
+            stage = static_unavailable
+        message = {
+            "static_not_authorized": "No DHCP lease; temporary IPv4 requires explicit --allow-temporary-static-ipv4 consent",
+            "static_permission_required": "No DHCP lease; temporary IPv4 requires a normally elevated Windows terminal",
+        }.get(stage, stage)
         raise WifiError(stage, f"WLAN readiness ended after {time.monotonic() - began:.1f}s: {message}")
 
     def snapshot(self):
@@ -568,6 +574,9 @@ class WindowsWifi:
             check["ipv4ElapsedSeconds"] = round(time.monotonic() - started, 3)
 
     def start_static(self, candidates, current, deadline, attempt):
+        # Spec 04 §8: elevation is necessary on Windows, never consent.
+        if not self.allow_static:
+            raise WifiError("static_not_authorized", "Temporary IPv4 was not authorized")
         static = attempt.setdefault("staticAttempts", [])
         addresses, routes = self.ip.addresses(), self.ip.routes()
         if (any(IPv4Address(row["address"]) in AP_NETWORK for row in addresses)

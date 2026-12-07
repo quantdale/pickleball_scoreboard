@@ -102,6 +102,7 @@ class DeploymentError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.device_reason = device_reason
+        self.request_sent = False
 
 
 def device_reason(value):
@@ -406,23 +407,27 @@ class Api:
             timing["seconds"] = round(time.monotonic() - began, 3)
             connection.close()
 
-    def public_info(self):
+    def public_info(self, *, timeout=5, retry=True):
         # Spec 04: retry only the unauthenticated, read-only identity probe. Each try outlasts
         # one device retransmission (lwIP's 3 s initial RTO).
         require(self.token is None, "protocol", "Public probe requires a fresh session")
         try:
-            return self.request("/api/info", timeout=5)
+            return self.request("/api/info", timeout=timeout)
         except DeploymentError as first:
-            if first.code != "transport":
+            if not retry or first.code != "transport":
                 raise
             time.sleep(0.5)
             try:
-                return self.request("/api/info", timeout=5)
+                return self.request("/api/info", timeout=timeout)
             except DeploymentError as second:
                 raise DeploymentError(second.code, f"Initial probe: {first}; recheck: {second}") from second
 
-    def login(self, key):
-        result = self.request("/api/session", "POST", headers={"X-Admin-Key": key})
+    def authenticated_info(self, *, timeout):
+        require(self.token is not None, "protocol", "Authenticated observation requires a session")
+        return self.request("/api/info", timeout=timeout)
+
+    def login(self, key, *, timeout=10):
+        result = self.request("/api/session", "POST", headers={"X-Admin-Key": key}, timeout=timeout)
         require(
             all(
                 isinstance(result.get(k), str)
@@ -435,8 +440,8 @@ class Api:
         self.token = result["token"]
         self.nonce = result["nonce"]
 
-    def status(self):
-        result = self.request("/api/status")
+    def status(self, *, timeout=10):
+        result = self.request("/api/status", timeout=timeout)
         require(
             isinstance(result.get("nonce"), str)
             and re.fullmatch("[0-9a-f]{64}", result["nonce"]),
@@ -610,8 +615,17 @@ def verify_health(info, build, slot, digest, witness=None):
 
 
 def finish_network(network, report, api, primary, *, observe_close=False):
-    # Spec 04 §8: retain the first failure even if close, WLAN restore or Ethernet also fails.
+    # Spec 04 §8: one owner, with independent cleanup steps and a redacted
+    # record of secondary failures. Never replace an active primary exception.
     first = primary
+
+    def failed(step, error):
+        nonlocal first
+        report.setdefault("cleanupFailures", {})[step] = getattr(error, "code", type(error).__name__)
+        if first is None:
+            first = error
+
+    observe = False
     if api is None or not api.token:
         report["maintenanceClosure"] = ("no_authenticated_session" if not report.get("authenticated")
                                         else "no_authenticated_session_to_close")
@@ -621,39 +635,37 @@ def finish_network(network, report, api, primary, *, observe_close=False):
             api.close()
             report["maintenanceCloseAccepted"] = True
             report["maintenanceClosure"] = "acknowledged"
-            if observe_close:
-                report["maintenanceLinkDownObserved"] = network.observe_close()
-                require(report["maintenanceLinkDownObserved"], "maintenance_link_still_up",
-                        "Close acknowledged but Windows did not observe the pinned link drop")
-        except (RuntimeError, OSError, KeyboardInterrupt) as error:
-            code = getattr(error, "code", type(error).__name__)
-            if code == "close_reply_lost" and observe_close:
-                # Spec 04 §8: the device can close while its reply is lost. Firmware resumes
-                # advertising only after teardown, so the link drop plus the caller's BLE
-                # recovery, not the reply, then proves closure.
+            observe = observe_close
+        except (Exception, KeyboardInterrupt) as error:
+            if getattr(error, "code", None) == "close_reply_lost" and observe_close:
+                # Link drop plus verified BLE recovery can prove closure even
+                # when its reply was lost. Neither is assumed here.
                 report["closeReplyLost"] = True
                 report["maintenanceClosure"] = "reply_lost"
-                report["maintenanceLinkDownObserved"] = network.observe_close()
-                if not report["maintenanceLinkDownObserved"]:
-                    report.setdefault("cleanupFailures", {})["close"] = code
-                    first = first if first is not None else DeploymentError(
-                        "maintenance_link_still_up", "Close reply lost and Windows did not observe the link drop")
+                observe = True
             else:
-                report.setdefault("cleanupFailures", {})["close"] = code
-                first = first if first is not None else error
+                failed("close", error)
+    if observe:
+        report["maintenanceLinkDownObserved"] = False
+        try:
+            report["maintenanceLinkDownObserved"] = network.observe_close()
+            require(report["maintenanceLinkDownObserved"], "maintenance_link_still_up",
+                    "Windows did not observe the pinned maintenance link drop")
+        except (Exception, KeyboardInterrupt) as error:
+            failed("closeObservation", error)
     for step, key, operation in (("wifi", "networkRestoration", network.restore),
                                  ("ethernet", "ethernetAfter", network.internet)):
         try:
             report[key] = operation()
             if step == "wifi":
                 require(report[key].get("restored") is True, "network_restoration", "Prior WLAN state was not restored")
-        except (RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        except (Exception, KeyboardInterrupt) as error:
             if step == "wifi":
                 report[key] = {"restored": False}
-            report.setdefault("cleanupFailures", {})[step] = getattr(error, "code", type(error).__name__)
-            if first is None:
-                first = (DeploymentError("network_restoration", "Prior WLAN state was not restored")
-                         if step == "wifi" else error)
+            previous = first
+            failed(step, error)
+            if previous is None and step == "wifi" and not isinstance(error, KeyboardInterrupt):
+                first = DeploymentError("network_restoration", "Prior WLAN state was not restored")
     if primary is None and first is not None:
         raise first
 
@@ -768,9 +780,18 @@ def deploy_transaction(
         )
         last = "reboot_timeout"
         candidate = network.api()
+        login_attempted = False
+
+        def observation_timeout():
+            remaining = deadline - clock()
+            require(remaining > 0, "reboot_timeout", "Post-install observation deadline reached")
+            return min(5, remaining)
+
         while clock() < deadline:
             try:
-                info = validate_target(candidate.public_info(), device)
+                raw_info = (candidate.authenticated_info(timeout=observation_timeout()) if api is not None else
+                            candidate.public_info(timeout=observation_timeout(), retry=False))
+                info = validate_target(raw_info, device)
                 slot = report["destinationSlot"]
                 report["observedAfterInstall"] = info
                 if (
@@ -783,11 +804,15 @@ def deploy_transaction(
                     info, release["build"], slot, release["imageSha256"], witness
                 )
                 if api is None:
-                    candidate.login(owner["maintenanceKey"])
+                    # One login after pinned public evidence, never replay an uncertain POST.
+                    budget = observation_timeout()
+                    login_attempted = True
+                    candidate.login(owner["maintenanceKey"], timeout=budget)
                     api = candidate
-                info = validate_target(api.request("/api/info"), device)
-                health = verify_health(info, release["build"], slot, release["imageSha256"], witness)
-                report["candidateMemory"] = maintenance_evidence(api.status())
+                    continue
+                memory = maintenance_evidence(api.status(timeout=observation_timeout()))
+                observation_timeout()  # Do not accept evidence arriving after the deadline.
+                report["candidateMemory"] = memory
                 report.update(
                     {
                         "after": info,
@@ -798,7 +823,9 @@ def deploy_transaction(
                     }
                 )
                 break
-            except (DeploymentError, RuntimeError, OSError) as error:
+            except (RuntimeError, OSError) as error:
+                if login_attempted and api is None:
+                    raise DeploymentError("session_unverified", "Post-install session not verified; no login retry") from error
                 last = (
                     error.code
                     if isinstance(error, DeploymentError)
@@ -822,8 +849,9 @@ def deploy_transaction(
 
 
 class Network:
-    def __init__(self, description):
+    def __init__(self, description, *, allow_static=False):
         self.description = description
+        self.allow_static = allow_static
         self.wifi = None  # BLE activation precedes Native WLAN adapter acquisition
         self.wifi_attempts = []
         self.http_timings = []
@@ -845,7 +873,7 @@ class Network:
 
         try:
             if self.wifi is None:
-                self.wifi = WindowsWifi(self.description)
+                self.wifi = WindowsWifi(self.description, allow_static=self.allow_static)
                 self.wifi.attempts = self.wifi_attempts
             return self.wifi.connect(*args, **kwargs)
         except WifiError as error:
@@ -1065,7 +1093,9 @@ def main():
     parser.add_argument("--expect-source-sha256")
     parser.add_argument("--expect-source-max-uptime-s", type=int,
                         help="Refuse to upload unless the authenticated source uptime is at most this")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="Skip board activation, not an offline command")
+    parser.add_argument("--allow-temporary-static-ipv4", action="store_true",
+                        help="Explicit consent for temporary IPv4 on the pinned Wi-Fi adapter after DHCP fails")
     parser.add_argument("--verify-ble-recovery", action="store_true",
                         help="After BLE verify/deploy and maintenance close, witness pinned BLE initial sync")
     parser.add_argument(
@@ -1209,7 +1239,8 @@ def main():
                     assert witness is not None
                     witness.reset()
 
-            network = Network(device.get("wifiDescription"))
+            network = Network(device.get("wifiDescription"), allow_static=args.allow_temporary_static_ipv4)
+            report["temporaryIpv4Authorized"] = args.allow_temporary_static_ipv4
             report["wifiAttempts"] = network.wifi_attempts
             report["httpTimings"] = getattr(network, "http_timings", [])
             report["bleRecoveryVerified"] = False
@@ -1304,7 +1335,7 @@ def main():
             if isinstance(error, DeploymentError)
             else "Operation failed; inspect bounded local evidence; secrets omitted",
         }
-        if getattr(error, "device_reason", None):
+        if isinstance(error, DeploymentError) and error.device_reason:
             report["failure"]["deviceReason"] = error.device_reason
         report["deploymentSuccess"] = False
     finally:

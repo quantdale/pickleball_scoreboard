@@ -15,6 +15,27 @@ from pathlib import Path
 
 import ota_tool
 
+# Dated, immutable baseline from docs/reports/browser-softap-ota-verification.md.
+# No historical directories or recovery data are exported by this audit.
+BASELINE_HASHES = {
+    'firmware.bin': '14e77d5d48aee05652276a2757277439e89dff6d92614b76a0882294638228ae',
+    'bootloader.bin': '3d234a7471f67b013686dabd4dee7c1fa915c9928463616a94bc9297acf1abf8',
+}
+
+
+def verify_baseline(directory):
+    for name, expected in BASELINE_HASHES.items():
+        path = directory / name
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > ota_tool.SLOT_SIZE or digest(path) != expected:
+            raise ValueError(f'Preserved baseline {name} does not match its recorded SHA-256')
+
+
+def fresh_output(path):
+    output = ota_tool.outside(path)
+    if output.exists() or any((parent / '.git').exists() for parent in output.parents):
+        raise ValueError('Use a new output directory outside any checkout')
+    return output
+
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -38,13 +59,11 @@ def main():
     parser.add_argument('--baseline-dir', type=Path, required=True)
     parser.add_argument('--platformio-home', type=Path, default=Path.home()/'.platformio')
     args = parser.parse_args()
-    output = ota_tool.outside(args.output_dir)
-    if output.exists():
-        parser.error('Use a new output directory; preserve previous manifests/images')
-    args.baseline_dir = args.baseline_dir.resolve()
-    expected = '14e77d5d48aee05652276a2757277439e89dff6d92614b76a0882294638228ae'
-    if digest(args.baseline_dir/'firmware.bin') != expected:
-        parser.error('Baseline is not the actually commissioned 3bf53dd application')
+    try:
+        output = fresh_output(args.output_dir)
+        verify_baseline(args.baseline_dir.resolve())
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     packages = args.platformio_home/'packages'
     framework = packages/'framework-arduinoespressif32'
     executable_suffix = '.exe' if os.name == 'nt' else ''
@@ -65,7 +84,8 @@ def main():
             parser.error('Bootloader ELF rollback state machine changed; inspect it manually')
     (output/'bootloader-rollback-disassembly.log').write_text(disassembly)
     report = {'hardwareTested': False, 'serialPortOpened': False, 'flashWritten': False,
-              'baselineApplicationSha256': expected, 'sdkRollbackEnabled': True,
+              'baselineApplicationSha256': BASELINE_HASHES['firmware.bin'],
+              'baselineBootloaderSha256': BASELINE_HASHES['bootloader.bin'], 'sdkRollbackEnabled': True,
               'bootloaderElfSha256': digest(bootloader), 'rollbackInstructionsPresentInInspectedElf': True,
               'hardwareRollbackDemonstrated': False, 'requiredFlashBytes': 0x400000,
               'slotBytes': ota_tool.SLOT_SIZE, 'variants': [], 'files': []}
@@ -83,7 +103,7 @@ def main():
             parser.error('Actual built OTA table does not match required layout')
         if table[-1]['offset']+table[-1]['bytes'] != 0x400000:
             parser.error('Partition table does not exactly fit4MB')
-        if digest(directory/'bootloader.bin') != digest(args.baseline_dir/'bootloader.bin'):
+        if digest(directory/'bootloader.bin') != BASELINE_HASHES['bootloader.bin']:
             parser.error('Bootloader differs from installed baseline; separate migration audit required')
         nm = subprocess.check_output([str(tools/('xtensa-esp32-elf-nm'+executable_suffix)), str(directory/'firmware.elf')], text=True)
         if not re.search(r' T verifyRollbackLater$', nm, re.M):
@@ -100,7 +120,6 @@ def main():
         target.mkdir()
         for name in ['firmware.bin', 'firmware.elf', 'partitions.bin', 'bootloader.bin']:
             shutil.copy2(directory/name, target/name)
-    shutil.copytree(args.baseline_dir, output/'baseline-usb-recovery')
     shutil.copy2(framework/'tools/partitions/boot_app0.bin', output/'initial-otadata.bin')
     for path in sorted(output.rglob('*')):
         if path.is_file():

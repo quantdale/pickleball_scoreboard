@@ -20,7 +20,7 @@ class ScoreboardPixelsTest {
     @Test
     fun everyPixelMatchesSharedFixturesAlsoVerifiedByActualCppRenderer() {
         val cases = JSONArray(resource("scoreboard_snapshots.json"))
-        assertEquals(60, cases.length())
+        assertEquals(96, cases.length()) // original 60, missing glyphs and four load patterns
         for (i in 0 until cases.length()) {
             val case = cases.getJSONObject(i)
             val state =

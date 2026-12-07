@@ -26,7 +26,15 @@ class FakeApi:
         self.network = network
         self.token = None
 
-    def public_info(self):
+    def public_info(self, *, timeout=5, retry=True):
+        if self.token is not None:
+            raise AssertionError("public discovery on an authenticated session")
+        return self.request("/api/info")
+
+    def authenticated_info(self, *, timeout):
+        if self.token is None or not self.network.installed:
+            raise AssertionError("invalid candidate observation")
+        self.network.observation_timeouts.append(timeout)
         return self.request("/api/info")
 
     def request(self, path, method="GET"):
@@ -34,7 +42,7 @@ class FakeApi:
         if path == "/api/close":
             n.closed = True
             return {"closed": True}
-        return {
+        observed = {
             "device": n.identity,
             "build": n.build if n.installed else "old",
             "slot": n.slot if n.installed else n.source_slot,
@@ -49,13 +57,20 @@ class FakeApi:
             else "pending",
             "unexpectedPrivateField": "should-not-be-copied",
         }
+        if n.installed and n.failure == "missing_health":
+            del observed["healthy"]
+        return observed
 
-    def login(self, key):
+    def login(self, key, *, timeout=10):
+        self.network.login_count += 1
         if self.network.failure == "authentication":
             raise d.DeploymentError("http_401", "rejected")
         self.token = bytes(range(32)).hex()
 
-    def status(self):
+    def status(self, *, timeout=10):
+        if self.network.installed and self.network.candidate_status_errors:
+            self.network.candidate_status_errors -= 1
+            raise d.DeploymentError("transport", "candidate status lost")
         return self.network.status
 
     def close(self):
@@ -97,6 +112,9 @@ class FakeNetwork:
         self.installed = False
         self.uploaded = False
         self.install_count = 0
+        self.login_count = 0
+        self.candidate_status_errors = 0
+        self.observation_timeouts = []
         self.internet_count = 0
         self.identity = DEVICE["httpDeviceId"]
         self.build = "new"
@@ -163,6 +181,53 @@ class LifecycleTest(unittest.TestCase):
         finally:
             self.assertTrue(network.restored)
         return report
+
+    def test_candidate_transient_status_failure_retries_reads_only(self):
+        network = FakeNetwork()
+        network.candidate_status_errors = 1
+        report = self.run_case(network)
+        self.assertTrue(report["installationVerified"])
+        self.assertEqual(len(network.observation_timeouts), 2)
+        self.assertEqual((network.login_count, network.upload_count, network.install_count), (2, 1, 1))
+
+    def test_permanent_authenticated_failure_expires_without_replay(self):
+        network = FakeNetwork()
+        network.candidate_status_errors = 100
+        report = {}
+        with self.assertRaisesRegex(d.DeploymentError, "deadline exceeded"):
+            self.run_case(network, report=report)
+        self.assertNotIn("installationVerified", report)
+        self.assertTrue(all(0 < timeout <= 5 for timeout in network.observation_timeouts))
+        self.assertEqual(network.observation_timeouts[-1], 1)
+        self.assertEqual((network.login_count, network.upload_count, network.install_count), (2, 1, 1))
+
+    def test_missing_candidate_health_cannot_authenticate_or_verify(self):
+        network = FakeNetwork("missing_health")
+        report = {}
+        with self.assertRaises(d.DeploymentError) as failure:
+            self.run_case(network, report=report)
+        self.assertEqual(failure.exception.code, "health_unconfirmed")
+        self.assertNotIn("installationVerified", report)
+        self.assertEqual((network.login_count, network.upload_count, network.install_count), (1, 1, 1))
+
+    def test_lost_close_and_interrupted_observation_do_not_skip_restores(self):
+        for observation in (OSError("radio"), KeyboardInterrupt()):
+            with self.subTest(error=type(observation).__name__):
+                network = Mock()
+                network.observe_close.side_effect = observation
+                network.restore.side_effect = OSError("wifi")
+                network.internet.side_effect = RuntimeError("ethernet")
+                api = Mock(token=bytes(32).hex())
+                api.close.side_effect = d.DeploymentError("close_reply_lost", "no response")
+                report = {}
+                primary = d.DeploymentError("write_failed", "primary")
+                d.finish_network(network, report, api, primary, observe_close=True)
+                self.assertEqual(report["cleanupFailures"], {"closeObservation": type(observation).__name__,
+                                                              "wifi": "OSError", "ethernet": "RuntimeError"})
+                self.assertFalse(report["networkRestoration"]["restored"])
+                network.restore.assert_called_once()
+                network.internet.assert_called_once()
+                api.close.assert_called_once()
 
     def with_close(self, network, side_effect):
         close = Mock(side_effect=side_effect)
@@ -634,9 +699,9 @@ class ProtocolTest(unittest.TestCase):
                 failure = d.DeploymentError('transport', f'POST /api/close failed at {stage}')
                 failure.request_sent = sent
                 with (patch.object(api, 'status'),
-                      patch.object(api, 'request', side_effect=failure) as request):
-                    with self.assertRaises(d.DeploymentError) as result:
-                        api.close()
+                      patch.object(api, 'request', side_effect=failure) as request,
+                      self.assertRaises(d.DeploymentError) as result):
+                    api.close()
                 self.assertEqual(result.exception.code, code)
                 request.assert_called_once_with('/api/close', 'POST')
 
@@ -646,9 +711,9 @@ class ProtocolTest(unittest.TestCase):
             with self.subTest(failing=failing):
                 connection = Mock()
                 getattr(connection, failing).side_effect = TimeoutError()
-                with patch.object(d.http.client, "HTTPConnection", return_value=connection):
-                    with self.assertRaises(d.DeploymentError) as result:
-                        api.request("/api/close", "POST")
+                with (patch.object(d.http.client, "HTTPConnection", return_value=connection),
+                      self.assertRaises(d.DeploymentError) as result):
+                    api.request("/api/close", "POST")
                 self.assertEqual(result.exception.code, "transport")
                 self.assertIs(result.exception.request_sent, sent)
         self.assertEqual([{k: t[k] for k in ("method", "path", "failedAt")} for t in api.timings],
@@ -661,14 +726,14 @@ class ProtocolTest(unittest.TestCase):
         connection = Mock()
         connection.getresponse.return_value.status = 200
         connection.getresponse.return_value.read.return_value = b'{"device": "court"}'
-        api.token = "secret-token"
+        api.token = bytes(range(32)).hex()
         with patch.object(d.http.client, "HTTPConnection", return_value=connection):
             self.assertEqual(api.request("/api/status"), {"device": "court"})
         self.assertEqual(len(timings), 1)
         self.assertEqual({k: timings[0][k] for k in ("method", "path", "status")},
                          {"method": "GET", "path": "/api/status", "status": 200})
         self.assertGreaterEqual(timings[0]["seconds"], 0)
-        self.assertNotIn("secret-token", json.dumps(timings))
+        self.assertNotIn(api.token, json.dumps(timings))
 
     def test_public_probe_does_not_retry_http_rejection(self):
         api = d.Api('192.168.4.210')
@@ -913,8 +978,9 @@ class WindowsReadinessTest(unittest.TestCase):
                               {"kind": "route", "index": 15, "prefix": "192.168.4.0/24", "nextHop": on_link}],
                 "dhcpEnabled": True, "interfaceState": "Connected"}
 
-    def run_wlan(self, snapshots, *, bssid=BSSID, timeout=6, expected=None, tcp_error=None, bss_after=0,
-                 prior_link=False, elevated=False, static=False, duplicate=False, foreign_routes=(), peer=BSSID, resolved=None):
+    def run_wlan(self, snapshots, *, bssid=BSSID, timeout=6, expected=None, tcp_error=None, bss_after: int | None = 0,
+                 prior_link=False, elevated=False, static=False, duplicate=False, foreign_routes=(), peer: str | None = BSSID,
+                 resolved=None, allow_static=True):
         clock = [0.]
         def sleep(seconds):
             clock[0] += seconds
@@ -929,6 +995,7 @@ class WindowsReadinessTest(unittest.TestCase):
         adapter.index = 15
         adapter.luid = 150
         adapter.static_address = adapter.static_policy = None
+        adapter.allow_static = allow_static
         adapter.ip = Mock()
         adapter.ip.addresses.return_value = []
         adapter.ip.routes.return_value = list(foreign_routes)
@@ -960,6 +1027,9 @@ class WindowsReadinessTest(unittest.TestCase):
                     adapter.connect(OWNER["ssid"], OWNER["apPassword"], self.BSSID, timeout=timeout)
                 self.assertEqual(error.exception.code, expected)
                 self.assertLessEqual(clock[0], timeout)
+                if not allow_static:
+                    windll.shell32.IsUserAnAdmin.assert_not_called()
+                    adapter.ip.add.assert_not_called()
             else:
                 connected = adapter.connect(OWNER["ssid"], OWNER["apPassword"], self.BSSID, timeout=timeout)
                 source = windows.STATIC_ADDRESSES[int(duplicate)] if static else "192.168.4.2"
@@ -986,7 +1056,7 @@ class WindowsReadinessTest(unittest.TestCase):
         attempt, _, tcp_calls = self.run_wlan([self.snapshot()], timeout=70, bss_after=27)
         seconds = [scan["seconds"] for scan in attempt["scans"]]
         self.assertEqual(seconds[0], 0)
-        self.assertTrue(all(b - a >= windows.BSS_SCAN_INTERVAL for a, b in zip(seconds, seconds[1:])))
+        self.assertTrue(all(b - a >= windows.BSS_SCAN_INTERVAL for a, b in zip(seconds[:-1], seconds[1:], strict=True)))
         self.assertLessEqual(attempt["bss"]["seconds"] - 27, windows.BSS_SCAN_INTERVAL)
         self.assertEqual(tcp_calls, 1)
 
@@ -1033,6 +1103,11 @@ class WindowsReadinessTest(unittest.TestCase):
         report, _, tcp = self.run_wlan([self.snapshot(state="Tentative")], timeout=35,
                                        expected="static_permission_required")
         self.assertEqual(report["dhcpResult"], "dhcp_not_ready")
+        self.assertEqual(tcp, 0)
+
+    def test_elevation_without_opt_in_cannot_assign_ipv4(self):
+        _, _, tcp = self.run_wlan([self.snapshot(state="Tentative")], timeout=35, elevated=True,
+                                  allow_static=False, expected="static_not_authorized")
         self.assertEqual(tcp, 0)
 
     def test_conflicting_local_route_refuses_static(self):

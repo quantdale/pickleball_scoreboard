@@ -4,6 +4,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import flash_backup as fb
 
@@ -34,10 +35,12 @@ class FakeChip:
 
 
 class BackupTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.out = self.directory / "court1.bin"
+
     def run_backup(self, chip, attempts=4):
-        directory = Path(tempfile.mkdtemp())
-        out = directory / "court1.bin"
-        return fb.backup(chip, directory / "chunks", out, attempts), out
+        return fb.backup(chip, self.directory, self.out, attempts), self.out
 
     def test_lossy_chunk_is_retried_and_backup_matches_chip_digest(self):
         chip = FakeChip(drops={(fb.CHUNK, fb.CHUNK): 3})
@@ -61,11 +64,44 @@ class BackupTest(unittest.TestCase):
 
     def test_digest_mismatch_discards_the_backup(self):
         chip = FakeChip(digest_ok=False)
-        directory = Path(tempfile.mkdtemp())
-        out = directory / "court1.bin"
         with self.assertRaisesRegex(fb.BackupError, "verify_flash digest"):
-            fb.backup(chip, directory / "chunks", out)
-        self.assertFalse(out.exists())
+            self.run_backup(chip)
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_matching_short_file_is_not_whole_chip_evidence(self):
+        self.out.write_bytes(b"short")
+        run = Mock(return_value=(0, "-- verify OK (digest matched)"))
+        with self.assertRaisesRegex(fb.BackupError, "exactly 4 MiB"):
+            fb.verify(run, self.out)
+        run.assert_not_called()
+
+    def test_interrupted_verify_leaves_no_publication_or_chunks(self):
+        chip = FakeChip()
+
+        def interrupt(command, *args):
+            if command == "verify_flash":
+                self.assertFalse(self.out.exists())
+                raise KeyboardInterrupt()
+            return chip(command, *args)
+
+        with self.assertRaisesRegex(fb.BackupError, "interrupted"):
+            self.run_backup(interrupt)
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_refuses_existing_and_out_of_scope_paths_before_access(self):
+        run = Mock()
+        self.out.write_bytes(b"preserve")
+        with self.assertRaisesRegex(fb.BackupError, "overwrite"):
+            self.run_backup(run)
+        self.assertEqual(self.out.read_bytes(), b"preserve")
+        checkout = self.directory / "linked"
+        checkout.mkdir()
+        (checkout / ".git").write_text("gitdir: test")
+        with self.assertRaisesRegex(fb.BackupError, "outside any checkout"):
+            fb.backup(run, checkout, checkout / "flash.bin")
+        with self.assertRaisesRegex(fb.BackupError, "approved private directory"):
+            fb.backup(run, self.directory, checkout / "flash.bin")
+        run.assert_not_called()
 
 
 class ExpectedImageTest(unittest.TestCase):
@@ -96,7 +132,7 @@ class CommandLineTest(unittest.TestCase):
                      ["backup", "--port", "COM11", "--output", "x.bin", "--confirm-isolated-usb-only",
                       "--baud", "230400"]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
-                fb.main(argv)
+                fb.main([*argv, "--private-dir", "."])
 
 
 if __name__ == "__main__":

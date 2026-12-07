@@ -8,9 +8,11 @@ LEFT SCORE   ◀ / ◀◀ / ▶ / ▶▶   RIGHT SCORE
 ```
 
 One arrow is server 1, two arrows are server 2, pointing at the serving team. The
-phone sets everything directly; the board does not apply rally rules. Use
-Android **2.3.1** with the current `court-hardened-006` firmware. In the Bluetooth
-scan, the board still appears as **PickleScore**. Older landscape pairs are listed under Compatibility; the landscape controller
+phone sets everything directly; the board does not apply rally rules. This guide
+shows the Android **2.3.1 source UI**. The last recorded Court 1 pairing is
+`court-hardened-006` with Android **2.2.1**; this guide is not a 2.3.1 deployment
+or qualification record. In the Bluetooth scan the board appears as **PickleScore**.
+Older landscape pairs are listed under Compatibility; the landscape controller
 refuses portrait firmware.
 
 ## Controls
@@ -75,8 +77,8 @@ does not authorize them.
    | Upside-down digits, arrow pointing right | Turned counter-clockwise | Turn the assembly 180°, or build `PICKLE_LANDSCAPE_MOUNT=2` |
    | Zeros in the middle, arrow split at the edges | Panels in bring-up order | Swap panel positions, or build `PICKLE_LANDSCAPE_MOUNT=3` |
 
-   Changing the mount by build option is a new signed image and needs a new
-   authorization; moving the assembly does not.
+   Do not reposition the assembly or install a different signed image without
+   separate approval for that physical or firmware operation.
 4. **Courtside check.** With the phone connected: Left `+` ×7, Right `+` ×5 shows
    `7 ◀ 5`; four taps on the arrow key show `◀◀`, `▶`, `▶▶`, `◀`; Switch Court
    shows `5 ▶ 7`. Compare the board with the phone's LED preview at each step.
@@ -102,10 +104,12 @@ The OTA maintenance tool works with both firmware generations.
 
 ## Rollback and recovery
 
-The latest authenticated record has `court-headroom-005b` in `ota_1` and the
-valid landscape fallback `court-headroom-005` in `ota_0`. Neither slot holds
-portrait firmware. See the [recorded deployment](reports/ota-reliability-followup.md)
-and the [recovery procedure](agent-ota-deployment.md#mode-b--isolated-usb-recovery-and-electrical-service).
+The [latest recorded Court 1 checkpoint](../README.md#court-1-production-baseline)
+puts `court-hardened-006` in `ota_1` and keeps `court-headroom-005` as the valid
+landscape fallback in `ota_0`. Neither recorded slot holds portrait firmware.
+The `-005b` wireless result is an [earlier report](reports/ota-reliability-followup.md),
+not the current checkpoint. For authorized service see the
+[recovery procedure](agent-ota-deployment.md#mode-b--isolated-usb-recovery-and-electrical-service).
 
 Portrait recovery is a separate owner-authorized operation, not a slot switch.
 The tag `portrait-1.3.1-court-undo-003` preserves source; use the separately

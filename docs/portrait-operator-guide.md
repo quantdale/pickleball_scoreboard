@@ -1,7 +1,11 @@
 # Portrait PickleScore: operator and migration guide
 
-**Court 1: `doubles-serve-001` on `ota_0`, `VALID`, confirmed and healthy.**
-The owner confirmed the portrait orientation and traditional Doubles play after
+**Historical portrait reference.** For the last recorded Court 1 installation,
+see the [landscape checkpoint](../README.md#court-1-production-baseline); the
+portrait images discussed here are not the current on-device fallback.
+
+At this historical checkpoint `doubles-serve-001` was `VALID`, confirmed and
+healthy on `ota_0`. The owner confirmed the portrait orientation and traditional Doubles play after
 [installation](reports/court1-doubles-serve-install.md). `portrait-order-004`
 on `ota_1` is the expected inactive fallback. The
 [1.2.0 Android and continuous Singles candidate](reports/court-controller-1.2.md)
@@ -40,7 +44,7 @@ The older `portrait-installed-003` has the wrong block order; do not install it.
   identifying physical left. Capture boot-like pixels if already present without
   reboot. Symmetric zeros are not enough to identify the transform.
 - For the separately authorized Singles trial, follow the [owner acceptance steps](reports/court-controller-1.2.md#court-1-acceptance-separate-authorization).
-  For Doubles scenarios, follow [Spec 01](specs/01-scoring-state-machine.md#7-worked-example-doubles-left-opens).
+  For Doubles scenarios, follow the [archived portrait Spec 01](https://github.com/quantdale/pickleball_scoreboard/blob/portrait-1.3.1-court-undo-003/docs/specs/01-scoring-state-machine.md#7-worked-example-doubles-left-opens).
   Stop on a discrepancy; do not redeploy or force rollback without new approval.
 - Require owner acceptance of illuminated panel order, physical safety, BLE play
   and runtime margins. Check cold-start DMA/BLE heap, maintenance admission and

@@ -4,7 +4,13 @@ Status: APPROVED for implementation by owner's browser-OTA master task. Physical
 
 ## 1. Preserved behavior
 
-Specs 01–03, all scoring BLE bytes/UUIDs, the 64×16 DMA surface and brightness 12/255 are preserved by OTA. The active scoreboard uses Spec 03's 16×64 portrait projection. RAM-only scores survive maintenance cancellation but reset to0-0-2 after an explicitly confirmed update reboot. No Android changes, internet, cloud, captive portal or new hardware.
+OTA preserves the current behavior in Specs 01–03: the landscape 64×16
+DMA surface, scoring BLE protocol and persisted display settings. Level 1
+remains 12/255. RAM-only scores and Undo survive maintenance cancellation
+without reboot. An explicitly confirmed update reboot starts at 0–0, Left
+serving, server 1, Doubles, with empty Undo history (Spec 01 §§4, 6). The
+portrait projection is historical. No Android changes, internet, cloud,
+captive portal or new hardware are needed for the browser updater.
 
 ## 2. Provisioning and trust
 

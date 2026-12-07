@@ -10,6 +10,7 @@
 
 - [Git and reconciliation record](git-baseline.md): provenance, tested source, excluded tips, publication method.
 - [Findings register](findings.md): root causes, priorities and affected seams.
+- [Implementation checkpoint](implementation.md): verified source work and gates still on hold.
 - [Completion roadmap](roadmap.md): scoped work packages and acceptance tests.
 - [Production qualification](qualification.md): release profiles, mandatory evidence, hold criteria.
 - [Evidence and coverage](evidence.md): commands/results, test limitations and repository coverage.

@@ -43,12 +43,14 @@ jobs:
             firmware/src/display_render_logic.cpp -o "$exporter"
           python3 scripts/check_display_snapshots.py --cpp-tool "$exporter"
 
-      - name: Test standalone spare-bench color diagnostic
+      - name: Test standalone spare-bench diagnostics
         working-directory: hardware-tests/p10-bringup
         run: |
-          binary="$RUNNER_TEMP/test-color-isolation"
-          c++ -std=c++11 -I include tests/test_color_isolation.cpp -o "$binary"
-          "$binary"
+          for test in test_color_isolation test_boundary_patterns; do
+            binary="$RUNNER_TEMP/$test"
+            c++ -std=c++11 -I include "tests/$test.cpp" -o "$binary"
+            "$binary"
+          done
 
       - name: Build production firmware profiles
         working-directory: firmware
@@ -60,6 +62,7 @@ jobs:
       - name: Run OTA CLI and package regressions
         run: |
           python3 -m unittest discover -s tools -v
+          python3 -m unittest discover -s scripts -p test_check_ota_build.py -v
           python3 scripts/test_ota_tool.py \
             --output-dir "$RUNNER_TEMP/ota-tool-tests"
 
@@ -76,13 +79,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Verify Gradle 8.9 wrapper JAR against Gradle's published checksum
+        working-directory: android
+        run: |
+          hash=498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17
+          jar=gradle/wrapper/gradle-wrapper.jar
+          printf '%s  %s\n' "$hash" "$jar" | sha256sum -c -
+
       # Uses the runner's preinstalled Android SDK (compileSdk 35 is
       # available; AGP auto-downloads any missing components).
       - name: Run unit tests and lint; build app and instrumentation APKs
         working-directory: android
         run: >-
-          bash ./gradlew testDebugUnitTest lintDebug
-          assembleDebug assembleDebugAndroidTest
+          bash ./gradlew testDebugUnitTest lintDebug lintRelease
+          assembleDebug assembleDebugAndroidTest assembleRelease
 
       - name: Run Compose tests on an API 35 emulator
         working-directory: android

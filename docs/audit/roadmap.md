@@ -1,6 +1,6 @@
 # Completion roadmap and work packages
 
-Status: **Pending** unless noted. This is a proposal for subsequent authorized implementation; no application, test, build or workflow changes in the audit. Read [handoff](README.md), [findings](findings.md) and [qualification](qualification.md) together. Names `W*` and `R*` are stable tracking IDs; each package should link the corresponding issue/PR/OpenSpec change as it is scheduled. No hardware subtask becomes actionable through this document alone.
+This is the original audit backlog, not the current status. See the [implementation checkpoint](implementation.md) for verified source changes and remaining holds. Read [handoff](README.md), [findings](findings.md) and [qualification](qualification.md) together. Names `W*` and `R*` are stable tracking IDs; each package should link the corresponding issue/PR/OpenSpec change as it is scheduled. No hardware subtask becomes actionable through this document alone.
 
 ```text
 W0 target scope and baseline

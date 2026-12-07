@@ -77,7 +77,9 @@ def reference(state: StateCase, font, arrow, layout):
 
 def cases() -> list[StateCase]:
     result: list[StateCase] = []
-    pairs = [(0, 0), (1, 8), (7, 5), (5, 2), (3, 3), (10, 25), (25, 10), (88, 99), (99, 99), (100, -1)]
+    pairs = [(0, 0), (1, 8), (7, 5), (5, 2), (3, 3), (10, 25), (25, 10),
+             (88, 99), (99, 99), (100, -1), (4, 6), (64, 46),
+             (44, 44), (50, 50), (55, 55), (80, 80)]
     for left, right in pairs:
         for side in ['L', 'R']:
             for mode, server in [('D', 1), ('D', 2), ('S', 1)]:

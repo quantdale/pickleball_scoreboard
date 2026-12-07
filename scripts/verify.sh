@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
-# verify.sh - one-stop verification for the pickleball_scoreboard repository.
+# verify.sh - offline-capable smoke subset, not full qualification.
+# See docs/development.md for OTA builds, lint, emulators and the other gates.
 #
 # Usage:
-#   bash scripts/verify.sh                 # run all checks
+#   bash scripts/verify.sh                 # run all smoke checks
 #   bash scripts/verify.sh --firmware-only # glyph drift + firmware build + host tests
 #   bash scripts/verify.sh --android-only  # glyph drift + Android unit tests
 #   bash scripts/verify.sh --help          # print this usage and exit

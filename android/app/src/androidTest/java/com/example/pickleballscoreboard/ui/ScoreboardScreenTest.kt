@@ -3,6 +3,7 @@ package com.example.pickleballscoreboard.ui
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,12 +58,12 @@ class ScoreboardScreenTest {
         status.value = status.value.copy(gameActionPending = !gameActions.canReset)
     }
 
-    private fun show() {
+    private fun show(viewport: Modifier = Modifier.fillMaxSize()) {
         compose.setContent {
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale.floatValue)) {
                 CourtTheme {
-                    Box(Modifier.fillMaxSize().testTag("controller")) {
+                    Box(viewport.testTag("controller")) {
                         ScoreboardScreen(
                             displayed.value,
                             status.value,
@@ -137,6 +138,17 @@ class ScoreboardScreenTest {
             compose.onNode(hasText(appName) or hasContentDescription(appName)).assertIsDisplayed()
             save(if (scale == 1f) "landscape-doubles" else "landscape-font-135", compose.onNodeWithTag("controller"))
         }
+    }
+
+    @Test
+    fun captureCompactStressProbeNotAnAcceptanceGate() {
+        fontScale.floatValue = 2f
+        show(Modifier.size(320.dp, 240.dp))
+        val controller = compose.onNodeWithTag("controller")
+        val bounds = controller.assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals(320f, (bounds.right - bounds.left).value, 1f)
+        assertEquals(240f, (bounds.bottom - bounds.top).value, 1f)
+        save("stress-320x240-font-200", controller)
     }
 
     @Test

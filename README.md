@@ -28,6 +28,7 @@ The [portrait release tag](https://github.com/quantdale/pickleball_scoreboard/tr
 and dedicated archive branch preserve recovery source; portrait is not the
 current on-device fallback.
 
+- [Production-readiness handoff](docs/audit/README.md) — verified source baseline, findings, completion roadmap and qualification gates.
 - [Landscape operator guide](docs/landscape-operator-guide.md) — controls, panel orientation, compatibility and recovery.
 - [Development and offline verification](docs/development.md) — toolchains, builds, tests and repository layout.
 - [Installed OTA and recovery](docs/agent-ota-deployment.md) — separately authorized operations; no automatic USB fallback.

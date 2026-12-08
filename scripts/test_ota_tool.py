@@ -153,6 +153,7 @@ class ToolTests(unittest.TestCase):
             magic, typ, subtype, address, size, name, flags = struct.unpack_from('<HBBII16sI', data, offset)
             if magic != 0x50AA:
                 break
+            self.assertEqual(flags, 0, f'unexpected partition flags: {name!r}')
             entries.append((name.rstrip(b'\0').decode(), typ, subtype, address, size))
         self.assertEqual(entries, [('nvs', 1, 2, 0x9000, 0x5000), ('otadata', 1, 0, 0xE000, 0x2000),
             ('ota_0', 0, 0x10, 0x10000, tool.SLOT_SIZE), ('ota_1', 0, 0x11, 0x200000, tool.SLOT_SIZE),

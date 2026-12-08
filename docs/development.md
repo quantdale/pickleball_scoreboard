@@ -30,6 +30,7 @@ python scripts/check_glyphs.py
 python scripts/check_brightness_levels.py
 python scripts/check_scoring_build.py
 python -m unittest discover -s tools -v
+node --test scripts/test_ota_web.cjs # Node 20+; fake browser responses, no device
 # Choose a new directory outside the checkout; these signing keys are test-only.
 python scripts/test_ota_tool.py --output-dir "$SESSION/signing-tests"
 # Compile the C++ exporter and compare it with the independent asset oracle.
@@ -44,7 +45,9 @@ library with `pio pkg install -d firmware -e native`, then run
 `python scripts/run_firmware_host_tests.py --output-dir "$SESSION/host"` with
 MSVC installed. The script also builds `render-snapshots.exe`. Never use bare
 `pio test`. `ota_budget`, `ota_ownership` and `ota_rollback_test` are diagnostics,
-not production builds. `esp32dev` is not an OTA update image. For the optional
+not production builds. The rollback fixture requires its own build-only command,
+`PICKLESCORE_BUILD_ID=bench-rollback-check pio run -d firmware -e ota_rollback_test`.
+`esp32dev` is not an OTA update image. For the optional
 rollback/partition audit, `scripts/check_ota_build.py` requires the preserved
 public pre-OTA baseline directory, not a freshly rebuilt substitute.
 

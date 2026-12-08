@@ -2,7 +2,7 @@
 #include "ble_service.h"
 #include "ble_advertising_guard.h"
 #include "ble_command_ingress.h"
-#include "ble_sync_gate.h"
+#include "manual_reports.h"
 #include "display_settings_store.h"
 #include "display_render.h"
 #include "state_payload.h"
@@ -28,6 +28,7 @@ BLE2902* cccd = nullptr;
 BLE2902* manualCccd = nullptr;
 GameState currentState; // Spec 01 §6: dedicated RAM, never grows from the heap.
 DisplaySettings settings; // Spec 03 §§2a/3: display settings, outside GameState and Undo.
+SettingsMaintenanceGate settingsGate;
 BleSyncGate syncGate, manualSyncGate;
 StaticQueue_t commandQueueStorage;
 uint8_t commandRecords[SCORING_QUEUE_DEPTH * sizeof(ScoringWrite)];
@@ -35,13 +36,14 @@ QueueHandle_t commands = nullptr;
 std::atomic<uint16_t> commandHandle{0}, stateHandle{0}, manualHandle{0};
 std::atomic<esp_gatt_if_t> gattsInterface{ESP_GATT_IF_NONE};
 std::atomic<uint16_t> activeConnId{UINT16_MAX};
-uint8_t pendingNotifies = 0;
+bool legacyPending = false;
+ManualReports manualReports;
 ExecWriteTracker execWriteTracker;
 esp_gatts_cb_t arduinoGatts = nullptr;
 AdvertisingGuard advertising;
 std::atomic<bool> centralConnected{false};
 #ifdef PICKLE_OTA_ENABLED
-std::atomic<bool> maintenanceRequested{false}, advertisingStopped{false};
+std::atomic<bool> advertisingStopped{false};
 std::atomic<uint32_t> activityCount{0};
 uint32_t maintenanceSequence = 0;
 // Spec04 Section3: boot once in BLE-only mode; never tear down BLE for maintenance.
@@ -121,7 +123,7 @@ class ServerCallbacks : public BLEServerCallbacks {
         cccd->setNotifications(false);
         manualCccd->setNotifications(false);
 #ifdef PICKLE_OTA_ENABLED
-        if (!maintenanceRequested.load()) startAdvertising();
+        if (!settingsGate.requested()) startAdvertising();
 #else
         startAdvertising();
 #endif
@@ -251,11 +253,11 @@ bool startBleService(const DisplaySettings& restored)
     return true;
 }
 
-static bool sendNotification(uint16_t handle, const std::string& payload)
+static bool sendNotification(uint16_t handle, const std::string& payload, const BleSyncGate& gate, uint32_t generation)
 {
     const esp_gatt_if_t iface = gattsInterface.load();
     const uint16_t connId = activeConnId.load();
-    if (!handle || iface == ESP_GATT_IF_NONE || connId == UINT16_MAX) return false;
+    if (!handle || iface == ESP_GATT_IF_NONE || connId == UINT16_MAX || gate.snapshot() != generation) return false;
     return esp_ble_gatts_send_indicate(
         iface, connId, handle, static_cast<uint16_t>(payload.size()),
         reinterpret_cast<uint8_t*>(const_cast<char*>(payload.data())), false) == ESP_OK;
@@ -263,54 +265,45 @@ static bool sendNotification(uint16_t handle, const std::string& payload)
 
 static bool sendLegacyState(const GameState& state)
 {
-    if (!syncGate.canNotify()) return true;
+    const uint32_t generation = syncGate.snapshot();
+    if (!BleSyncGate::subscribed(generation)) return true;
     const std::string payload = serializeStatePayload(state);
-    if (!sendNotification(stateHandle.load(), payload)) return false;
+    if (!sendNotification(stateHandle.load(), payload, syncGate, generation)) return false;
     Serial.printf("BLE STATE %s\n", payload.c_str());
     return true;
 }
 
-static bool notifyManualState(const GameState& state)
+// Spec 02 §§5–6: the loop projects current values at submission (also on retry).
+static bool submitManual(ManualReport report, uint32_t generation)
 {
-    if (!manualSyncGate.canNotify()) return true;
-    const std::string payload = serializeManualStatePayload(state);
-    if (!sendNotification(manualHandle.load(), payload)) return false;
-    Serial.printf("BLE STATE MANUAL %s\n", payload.c_str());
-    return true;
-}
-
-// Spec 02 §5: the brightness report shares the Manual State stream and its CCCD.
-static bool notifyBrightness()
-{
-    if (!manualSyncGate.canNotify()) return true;
-    const std::string payload = serializeBrightnessPayload(settings.level());
-    if (!sendNotification(manualHandle.load(), payload)) return false;
-    Serial.printf("BLE BRIGHTNESS %s value=%u\n", payload.c_str(), unsigned(brightnessValue(settings.level())));
-    return true;
-}
-
-// Spec 02 §5a: the color report follows the brightness report on the same stream.
-static bool notifyColor()
-{
-    if (!manualSyncGate.canNotify()) return true;
-    const std::string payload = serializeColorPayload(settings.color());
-    if (!sendNotification(manualHandle.load(), payload)) return false;
-    Serial.printf("BLE COLOR %s\n", payload.c_str());
-    return true;
-}
-
-static void recordNotify(uint8_t bit, bool sent)
-{
-    if (sent) pendingNotifies &= uint8_t(~bit);
-    else pendingNotifies |= bit;
+    const uint16_t handle = manualHandle.load();
+    switch (report) {
+        case ManualReport::State: {
+            const auto payload = serializeManualStatePayload(currentState);
+            if (!sendNotification(handle, payload, manualSyncGate, generation)) return false;
+            Serial.printf("BLE STATE MANUAL %s\n", payload.c_str());
+            return true;
+        }
+        case ManualReport::Brightness: {
+            const auto payload = serializeBrightnessPayload(settings.level());
+            if (!sendNotification(handle, payload, manualSyncGate, generation)) return false;
+            Serial.printf("BLE BRIGHTNESS %s value=%u\n", payload.c_str(), unsigned(brightnessValue(settings.level())));
+            return true;
+        }
+        case ManualReport::Color: {
+            const auto payload = serializeColorPayload(settings.color());
+            if (!sendNotification(handle, payload, manualSyncGate, generation)) return false;
+            Serial.printf("BLE COLOR %s\n", payload.c_str());
+            return true;
+        }
+    }
+    return false;
 }
 
 bool processBleCommands()
 {
     bool changed = false;
-    if (!syncGate.canNotify()) pendingNotifies &= uint8_t(~PENDING_LEGACY_STATE);
-    if (!manualSyncGate.canNotify())
-        pendingNotifies &= uint8_t(~(PENDING_MANUAL_STATE | PENDING_BRIGHTNESS | PENDING_COLOR));
+    if (!syncGate.canNotify()) legacyPending = false;
     ScoringWrite command{};
     // Bound each loop iteration even if a central floods the input.
     for (std::size_t count = 0; count < SCORING_QUEUE_DEPTH && xQueueReceive(commands, &command, 0) == pdTRUE; ++count) {
@@ -318,48 +311,33 @@ bool processBleCommands()
         if (effect.brightnessChanged) {
             // Spec 03 §2a: applied before it is reported; a repeated level does not notify.
             setDisplayBrightness(brightnessValue(settings.level()));
-            recordNotify(PENDING_BRIGHTNESS, notifyBrightness());
+            manualReports.changed(manualSyncGate, ManualReport::Brightness, submitManual);
         }
         if (effect.colorChanged) {
             // Spec 03 §3: the loop repaints once after this batch.
             setDisplayColor(ledColor565(settings.color()));
             changed = true;
-            recordNotify(PENDING_COLOR, notifyColor());
+            manualReports.changed(manualSyncGate, ManualReport::Color, submitManual);
         }
         if (effect.visibleChange) {
             changed = true;
-            notifyState(currentState);
+            legacyPending = !sendLegacyState(currentState);
         }
         if (effect.visibleChange || effect.undoStatusChanged)
-            recordNotify(PENDING_MANUAL_STATE, notifyManualState(currentState));
+            manualReports.changed(manualSyncGate, ManualReport::State, submitManual);
     }
-    if (syncGate.takeSync()) pendingNotifies |= PENDING_LEGACY_STATE;
-    if (manualSyncGate.takeSync())
-        pendingNotifies |= PENDING_MANUAL_STATE | PENDING_BRIGHTNESS | PENDING_COLOR;
-    if ((pendingNotifies & PENDING_LEGACY_STATE) && syncGate.canNotify()) notifyState(currentState);
-    if (manualSyncGate.canNotify()) {
-        // Spec 02 §6: state first, it gates readiness.
-        if (pendingNotifies & PENDING_MANUAL_STATE)
-            recordNotify(PENDING_MANUAL_STATE, notifyManualState(currentState));
-        if (!(pendingNotifies & PENDING_MANUAL_STATE)) {
-            if (pendingNotifies & PENDING_BRIGHTNESS) recordNotify(PENDING_BRIGHTNESS, notifyBrightness());
-            if (pendingNotifies & PENDING_COLOR) recordNotify(PENDING_COLOR, notifyColor());
-        }
-    }
+    if (syncGate.takeSync() || legacyPending) legacyPending = !sendLegacyState(currentState);
+    manualReports.flush(manualSyncGate, submitManual);
     return changed;
 }
 
 void saveDisplaySettingsIfDue()
 {
-#ifdef PICKLE_OTA_ENABLED
-    if (maintenanceRequested.load()) return; // no NVS work during a maintenance session
-#endif
-    const uint32_t now = millis();
-    if (!settings.saveDue(now)) return;
-    const bool ok = storeDisplaySettings(settings);
-    settings.saved(ok, now);
-    Serial.printf("DISPLAY SETTINGS %s level=%u color=%c\n", ok ? "saved" : "save failed",
-                  unsigned(settings.level()), static_cast<char>(settings.color()));
+    if (settings.saveIfDue(millis(), settingsGate, storeDisplaySettings)) {
+        const bool saved = !settings.levelUnsaved() && !settings.colorUnsaved();
+        Serial.printf("DISPLAY SETTINGS %s level=%u color=%c\n", saved ? "saved" : "save incomplete",
+                      unsigned(settings.level()), static_cast<char>(settings.color()));
+    }
 }
 
 const DisplaySettings& getDisplaySettings() { return settings; }
@@ -367,7 +345,7 @@ const DisplaySettings& getDisplaySettings() { return settings; }
 void maintainAdvertising()
 {
 #ifdef PICKLE_OTA_ENABLED
-    const bool maintenance = maintenanceRequested.load();
+    const bool maintenance = settingsGate.requested();
 #else
     const bool maintenance = false;
 #endif
@@ -381,19 +359,19 @@ bool bleClientConnected() { return centralConnected.load(); }
 uint32_t bleActivityCount() { return activityCount.load(); }
 bool bleMaintenanceExclusive()
 {
-    return maintenanceRequested.load() && advertisingStopped.load() && !centralConnected.load() &&
+    return settingsGate.exclusive() && advertisingStopped.load() && !centralConnected.load() &&
         activityCount.load() == maintenanceSequence && uxQueueMessagesWaiting(commands) == 0;
 }
 void endBleMaintenance()
 {
-    const bool wasRequested = maintenanceRequested.exchange(false);
+    const bool wasRequested = settingsGate.cancel();
     if (wasRequested && !centralConnected.load()) startAdvertising();
 }
 bool beginBleMaintenance()
 {
     if (centralConnected.load() || uxQueueMessagesWaiting(commands)) return false;
     maintenanceSequence = activityCount.load();
-    maintenanceRequested = true;
+    settingsGate.request();
     advertisingStopped = false;
     BLEDevice::stopAdvertising();
     const uint32_t start = millis();
@@ -408,8 +386,3 @@ bool beginBleMaintenance()
 #endif
 
 const GameState& getGameState() { return currentState; }
-
-void notifyState(const GameState& state)
-{
-    recordNotify(PENDING_LEGACY_STATE, sendLegacyState(state));
-}

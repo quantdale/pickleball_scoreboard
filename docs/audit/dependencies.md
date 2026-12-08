@@ -12,9 +12,9 @@
   plugin artifacts are not locked by that runtime file.
 - ESP32: PlatformIO 6.1.19, `espressif32` 6.13.0 resolved Arduino
   `3.20017.241212+sha.dcc1105b`, Xtensa `8.4.0+2021r2-patch5`, esptool
-  `2.41100.0` (4.11.0). HUB75 3.0.15 and GFX 1.12.6 resolved BusIO 1.17.4;
-  native resolved platform 1.2.1 and Unity 2.6.1 on Windows. No production
-  dependency, DMA or rollback change. Historical SDK support and resolved
+  `2.41100.0` (4.11.0). HUB75 3.0.15 and GFX 1.12.6 use BusIO 1.17.4;
+  the native platform is 1.2.1 with Unity 2.6.1. The latter pins record the
+  existing resolution, not dependency upgrades. Historical SDK support and resolved
   artifacts need separate attestation before a firmware release; no SDK migration.
 - Windows: `bleak==3.0.1`, `pyserial==3.5`. PyPI version metadata reported no
   entries in `vulnerabilities` for these two pins; that is not a comprehensive

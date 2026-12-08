@@ -1,7 +1,9 @@
 // Spec 02 §§4–5a and Spec 03 §§2a/3: operator brightness and color, independent of scoring.
 #include <unity.h>
+#include <cstring>
 #include <string>
 #include "ble_command_parser.h"
+#include "display_settings_store.h"
 #include "state_payload.h"
 #include "../test_state_asserts.h"
 
@@ -153,10 +155,15 @@ void test_save_waits_for_a_settled_level()
     brightness.applyLevel(3, 1500); // rapid taps restart the delay
     TEST_ASSERT_FALSE(brightness.saveDue(1500 + delay - 1));
     TEST_ASSERT_TRUE(brightness.saveDue(1500 + delay));
-    brightness.saved(false, 1500 + delay); // failed write: retry after a full delay
+    SettingsMaintenanceGate gate;
+    TEST_ASSERT_TRUE(brightness.saveIfDue(1500 + delay, gate, [](const DisplaySettings&) {
+        return SettingsSaveResult{SaveOutcome::NotOpened, SaveOutcome::Skipped};
+    })); // failed open: retry after a full delay
     TEST_ASSERT_FALSE(brightness.saveDue(1500 + 2 * delay - 1));
     TEST_ASSERT_TRUE(brightness.saveDue(1500 + 2 * delay));
-    brightness.saved(true, 1500 + 2 * delay);
+    TEST_ASSERT_TRUE(brightness.saveIfDue(1500 + 2 * delay, gate, [](const DisplaySettings&) {
+        return SettingsSaveResult{SaveOutcome::Committed, SaveOutcome::Skipped};
+    }));
     TEST_ASSERT_FALSE(brightness.saveDue(UINT32_MAX));
     brightness.applyLevel(4, 20000);
     brightness.applyLevel(3, 20100); // back to the stored level: nothing to write
@@ -287,14 +294,19 @@ void test_save_settles_both_settings_and_writes_only_changes()
     settings.applyLevel(2, 2500); // either setting restarts the shared delay
     TEST_ASSERT_FALSE(settings.saveDue(1000 + delay));
     TEST_ASSERT_TRUE(settings.saveDue(2500 + delay));
-    settings.saved(true, 2500 + delay);
+    SettingsMaintenanceGate gate;
+    TEST_ASSERT_TRUE(settings.saveIfDue(2500 + delay, gate, [](const DisplaySettings&) {
+        return SettingsSaveResult{SaveOutcome::Committed, SaveOutcome::Committed};
+    }));
     TEST_ASSERT_FALSE(settings.colorUnsaved() || settings.levelUnsaved());
     TEST_ASSERT_FALSE(settings.saveDue(UINT32_MAX));
     settings.applyColor(LedColor::Blue, 9000);
     settings.applyColor(LedColor::Red, 9100); // back to the stored color: nothing to write
     TEST_ASSERT_FALSE(settings.saveDue(9100 + delay));
     settings.applyColor(LedColor::Green, 20000);
-    settings.saved(false, 20000 + delay); // failed write: retry after a full delay
+    TEST_ASSERT_TRUE(settings.saveIfDue(20000 + delay, gate, [](const DisplaySettings&) {
+        return SettingsSaveResult{SaveOutcome::Skipped, SaveOutcome::Uncertain};
+    })); // failed write: retry after a full delay
     TEST_ASSERT_FALSE(settings.saveDue(20000 + 2 * delay - 1));
     TEST_ASSERT_TRUE(settings.saveDue(20000 + 2 * delay));
 }
@@ -322,6 +334,88 @@ void test_color_report_is_distinct_from_state_and_brightness()
     TEST_ASSERT_EQUAL_STRING("K,R", serializeColorPayload(LedColor::Red).c_str());
 }
 
+void test_partial_save_keeps_the_acknowledged_baseline_for_each_key()
+{
+    for (const bool levelCommits : {true, false}) {
+        SettingsMaintenanceGate gate;
+        DisplaySettings settings;
+        settings.applyLevel(3, 10);
+        settings.applyColor(LedColor::Red, 10);
+        uint8_t storedLevel = 1, storedColor = 'W';
+        unsigned levelWrites = 0, colorWrites = 0;
+        bool transientFault = true;
+        auto store = [&](const DisplaySettings& dirty) {
+            return writeDirtyDisplaySettings(dirty, [&](const char* key, uint8_t value) {
+                const bool level = std::strcmp(key, "level") == 0;
+                if (!level) TEST_ASSERT_EQUAL_STRING("color", key);
+                ++(level ? levelWrites : colorWrites);
+                if (transientFault && level != levelCommits) return SaveOutcome::Uncertain;
+                (level ? storedLevel : storedColor) = value;
+                return SaveOutcome::Committed;
+            });
+        };
+        TEST_ASSERT_TRUE(settings.saveIfDue(3010, gate, store));
+        TEST_ASSERT_EQUAL(!levelCommits, settings.levelUnsaved());
+        TEST_ASSERT_EQUAL(levelCommits, settings.colorUnsaved());
+        const DisplaySettings rebooted(restoredBrightnessLevel(true, storedLevel), restoredLedColor(true, storedColor));
+        TEST_ASSERT_EQUAL_UINT8(levelCommits ? 3 : 1, rebooted.level());
+        TEST_ASSERT_TRUE(rebooted.color() == (levelCommits ? LedColor::White : LedColor::Red));
+        TEST_ASSERT_FALSE(settings.saveIfDue(6009, gate, store));
+        transientFault = false;
+        TEST_ASSERT_TRUE(settings.saveIfDue(6010, gate, store));
+        TEST_ASSERT_EQUAL_UINT(levelCommits ? 1 : 2, levelWrites);
+        TEST_ASSERT_EQUAL_UINT(levelCommits ? 2 : 1, colorWrites);
+        TEST_ASSERT_EQUAL_UINT8(3, storedLevel);
+        TEST_ASSERT_EQUAL_UINT8('R', storedColor);
+    }
+}
+
+void test_reversion_after_one_committed_byte_and_one_uncertain_byte()
+{
+    SettingsMaintenanceGate gate;
+    DisplaySettings settings;
+    settings.applyLevel(3, 10);
+    settings.applyColor(LedColor::Red, 10);
+    TEST_ASSERT_TRUE(settings.saveIfDue(3010, gate, [](const DisplaySettings&) {
+        return SettingsSaveResult{SaveOutcome::Committed, SaveOutcome::Uncertain};
+    }));
+    // Even the failed put may have written its byte before reporting failure.
+    settings.applyLevel(1, 3020);
+    settings.applyColor(LedColor::White, 3020);
+    TEST_ASSERT_TRUE(settings.levelUnsaved());
+    TEST_ASSERT_TRUE(settings.colorUnsaved());
+    TEST_ASSERT_TRUE(settings.saveIfDue(6020, gate, [](const DisplaySettings& dirty) {
+        return writeDirtyDisplaySettings(dirty, [](const char* key, uint8_t value) {
+            TEST_ASSERT_EQUAL_UINT8(std::strcmp(key, "level") == 0 ? 1 : 'W', value);
+            return SaveOutcome::Committed;
+        });
+    }));
+    TEST_ASSERT_FALSE(settings.saveDue(99999));
+}
+
+void test_maintenance_and_save_ownership_exclude_each_other()
+{
+    SettingsMaintenanceGate gate;
+    DisplaySettings settings;
+    settings.applyLevel(2, 10);
+    unsigned calls = 0;
+    auto store = [&](const DisplaySettings&) {
+        ++calls;
+        gate.request(); // a session is requested during a slow NVS commit
+        TEST_ASSERT_TRUE(gate.requested());
+        TEST_ASSERT_FALSE(gate.exclusive());
+        return SettingsSaveResult{SaveOutcome::Committed, SaveOutcome::Skipped};
+    };
+    TEST_ASSERT_TRUE(settings.saveIfDue(3010, gate, store));
+    TEST_ASSERT_TRUE(gate.exclusive());
+    settings.applyLevel(3, 3020);
+    TEST_ASSERT_FALSE(settings.saveIfDue(6020, gate, store));
+    TEST_ASSERT_EQUAL_UINT(1, calls);
+    TEST_ASSERT_TRUE(gate.cancel());
+    TEST_ASSERT_TRUE(settings.saveIfDue(6021, gate, store));
+    TEST_ASSERT_EQUAL_UINT(2, calls);
+}
+
 int main()
 {
     UNITY_BEGIN();
@@ -341,5 +435,8 @@ int main()
     RUN_TEST(test_save_settles_both_settings_and_writes_only_changes);
     RUN_TEST(test_restore_unknown_color_records_as_white);
     RUN_TEST(test_color_report_is_distinct_from_state_and_brightness);
+    RUN_TEST(test_partial_save_keeps_the_acknowledged_baseline_for_each_key);
+    RUN_TEST(test_reversion_after_one_committed_byte_and_one_uncertain_byte);
+    RUN_TEST(test_maintenance_and_save_ownership_exclude_each_other);
     return UNITY_END();
 }

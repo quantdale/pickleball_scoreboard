@@ -22,6 +22,9 @@ void setup()
 #endif
     const DisplaySettings restored = loadDisplaySettings(); // Spec 03 §§2a/3: before the boot frame
     if (!initDisplay(brightnessValue(restored.level()), ledColor565(restored.color()))) {
+#ifdef PICKLE_OTA_ENABLED
+        failOtaBootValidation(); // Spec 04 §7: display initialization is a trial prerequisite
+#endif
         while (true) delay(1000); // do not operate an uninitialized display
     }
     renderState(getGameState()); // Spec 03 §5: static boot position, before BLE init
@@ -30,6 +33,9 @@ void setup()
 #endif
     if (!startBleService(restored)) {
         Serial.println("ERROR: BLE initialization failed");
+#ifdef PICKLE_OTA_ENABLED
+        failOtaBootValidation(); // Spec 04 §7: BLE initialization is a trial prerequisite
+#endif
         while (true) delay(1000);
     }
 #ifdef PICKLE_OTA_ENABLED

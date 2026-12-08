@@ -39,11 +39,4 @@ struct ExecWriteTracker {
     void reset() { arduinoPrepPending = false; }
 };
 
-enum NotifyPendingBit : uint8_t {
-    PENDING_LEGACY_STATE = 1u << 0,
-    PENDING_MANUAL_STATE = 1u << 1,
-    PENDING_BRIGHTNESS = 1u << 2,
-    PENDING_COLOR = 1u << 3,
-};
-
 #endif // BLE_COMMAND_INGRESS_H

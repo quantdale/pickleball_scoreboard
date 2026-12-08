@@ -85,8 +85,11 @@ below the near-255 values the driver documents for ghosting.
   Reset, reconnects and maintenance leave it unchanged.
 - **Persistence.** The level and the color (§3) are stored as one byte each in
   NVS namespace `pksdisp`, apart from the maintenance credentials. A setting is
-  written only after neither has changed for 3 s, only if it differs from the
-  stored byte, and never during a maintenance session. Boot restores both
+  written only after neither has changed for 3 s and only if it differs from
+  the last known stored byte or its previous write outcome is uncertain. No
+  save overlaps an exclusive maintenance session. The bytes commit separately;
+  a partial save updates only the acknowledged baseline and power loss can
+  leave a mix of old and new values. Boot restores both
   before the first frame. A missing or invalid level restores level 1, a level
   above the cap restores the cap, and a missing or unknown color restores White.
 - **Color and current.** P10 drivers sink a fixed current per lit channel, so at

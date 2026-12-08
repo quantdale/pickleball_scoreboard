@@ -3,7 +3,7 @@
 #include <array>
 #include <vector>
 #include "ble_command_ingress.h"
-#include "ble_sync_gate.h"
+#include "manual_reports.h"
 #include "state_payload.h"
 
 void setUp() {}
@@ -301,6 +301,99 @@ void test_exec_write_tracker_responds_to_orphaned_exec_write()
     TEST_ASSERT_FALSE(tracker.takeArduinoExecForward());
 }
 
+void test_initial_manual_sync_orders_state_and_settings_independent_of_legacy()
+{
+    for (bool legacyFirst : {false, true}) {
+        BleSyncGate legacy, manual;
+        ManualReports reports;
+        GameState state;
+        DisplaySettings settings;
+        std::vector<std::string> sent;
+        auto send = [&](ManualReport report, uint32_t) {
+            switch (report) {
+                case ManualReport::State: sent.push_back(serializeManualStatePayload(state)); break;
+                case ManualReport::Brightness: sent.push_back(serializeBrightnessPayload(settings.level())); break;
+                case ManualReport::Color: sent.push_back(serializeColorPayload(settings.color())); break;
+            }
+            return true;
+        };
+        legacy.connect(); manual.connect();
+        if (legacyFirst) legacy.subscription(true);
+        reports.flush(manual, send);
+        TEST_ASSERT_TRUE(sent.empty());
+        manual.subscription(true);
+        if (!legacyFirst) legacy.subscription(true);
+        // The loop may apply these already-admitted writes before initial sync.
+        TEST_ASSERT_TRUE(applyBoardCommand("B3", 2, state, settings, 1).brightnessChanged);
+        reports.changed(manual, ManualReport::Brightness, send);
+        TEST_ASSERT_TRUE(applyBoardCommand("KR", 2, state, settings, 1).colorChanged);
+        reports.changed(manual, ManualReport::Color, send);
+        TEST_ASSERT_TRUE(applyBoardCommand("+L", 2, state, settings, 1).visibleChange);
+        reports.changed(manual, ManualReport::State, send);
+        TEST_ASSERT_TRUE(sent.empty());
+        reports.flush(manual, send);
+        TEST_ASSERT_EQUAL_UINT(3, sent.size());
+        TEST_ASSERT_EQUAL_STRING("1,0,L,1,0,D,1", sent[0].c_str());
+        TEST_ASSERT_EQUAL_STRING("B,3,4", sent[1].c_str());
+        TEST_ASSERT_EQUAL_STRING("K,R", sent[2].c_str());
+        TEST_ASSERT_TRUE(legacy.takeSync());
+        reports.flush(manual, send);
+        TEST_ASSERT_EQUAL_UINT(3, sent.size());
+    }
+}
+
+void test_initial_manual_retries_do_not_send_later_reports_early()
+{
+    for (ManualReport firstFail : {ManualReport::State, ManualReport::Brightness, ManualReport::Color}) {
+        ManualReports reports;
+        BleSyncGate gate;
+        gate.connect(); gate.subscription(true);
+        std::vector<ManualReport> sent;
+        bool blocked = true;
+        auto send = [&](ManualReport report, uint32_t) {
+            if (report == firstFail && blocked) return false;
+            sent.push_back(report);
+            return true;
+        };
+        reports.flush(gate, send);
+        const size_t initialSent = sent.size();
+        TEST_ASSERT_EQUAL_UINT(firstFail == ManualReport::State ? 0 : firstFail == ManualReport::Brightness ? 1 : 2,
+                               initialSent);
+        reports.changed(gate, ManualReport::Color, send);
+        // Change the snapshot again even if the initial state already went out.
+        reports.changed(gate, ManualReport::State, send);
+        reports.flush(gate, send);
+        TEST_ASSERT_EQUAL_UINT(initialSent, sent.size());
+        blocked = false;
+        reports.flush(gate, send);
+        TEST_ASSERT_EQUAL_UINT(initialSent ? 4 : 3, sent.size());
+        TEST_ASSERT_TRUE(sent[0] == ManualReport::State && sent[1] == ManualReport::Brightness && sent[2] == ManualReport::Color);
+        if (initialSent) TEST_ASSERT_TRUE(sent[3] == ManualReport::State);
+    }
+}
+
+void test_manual_session_change_restarts_delivery_even_during_submission()
+{
+    BleSyncGate gate;
+    ManualReports reports;
+    std::vector<ManualReport> attempts;
+    gate.connect(); gate.subscription(true);
+    reports.flush(gate, [&](ManualReport report, uint32_t generation) {
+        attempts.push_back(report);
+        TEST_ASSERT_EQUAL_UINT32(gate.snapshot(), generation);
+        // Model callbacks landing while the loop is submitting a report.
+        gate.disconnect(); gate.connect(); gate.subscription(true);
+        return true;
+    });
+    TEST_ASSERT_EQUAL_UINT(1, attempts.size());
+    attempts.clear();
+    reports.flush(gate, [&](ManualReport report, uint32_t) { attempts.push_back(report); return true; });
+    const std::vector<ManualReport> all{ManualReport::State, ManualReport::Brightness, ManualReport::Color};
+    TEST_ASSERT_TRUE(attempts == all);
+    gate.subscription(false);
+    reports.flush(gate, [&](ManualReport, uint32_t) { TEST_FAIL_MESSAGE("unsubscribed notification"); return false; });
+}
+
 int main()
 {
     UNITY_BEGIN();
@@ -318,5 +411,8 @@ int main()
     RUN_TEST(test_setting_writes_share_the_fifo_and_survive_reconnect);
     RUN_TEST(test_advertising_guard_retries_only_unconfirmed_starts);
     RUN_TEST(test_exec_write_tracker_responds_to_orphaned_exec_write);
+    RUN_TEST(test_initial_manual_sync_orders_state_and_settings_independent_of_legacy);
+    RUN_TEST(test_initial_manual_retries_do_not_send_later_reports_early);
+    RUN_TEST(test_manual_session_change_restarts_delivery_even_during_submission);
     return UNITY_END();
 }

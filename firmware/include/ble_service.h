@@ -17,7 +17,6 @@ void saveDisplaySettingsIfDue();
 void maintainAdvertising();
 const GameState& getGameState();
 const DisplaySettings& getDisplaySettings();
-void notifyState(const GameState& state);
 
 #ifdef PICKLE_OTA_ENABLED
 // Spec 04 Section 3: no BLE deinit, state reset or discarded acknowledged writes.

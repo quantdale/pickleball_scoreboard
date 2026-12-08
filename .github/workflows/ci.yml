@@ -59,6 +59,9 @@ jobs:
       - name: Audit production journal RAM and BLE write dispatch
         run: python3 scripts/check_scoring_build.py
 
+      - name: Test embedded OTA browser logic without network or hardware
+        run: node --test scripts/test_ota_web.cjs
+
       - name: Run OTA CLI and package regressions
         run: |
           python3 -m unittest discover -s tools -v

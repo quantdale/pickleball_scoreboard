@@ -6,7 +6,18 @@
 // Spec 03 §§2a/3: one byte per setting in NVS namespace "pksdisp", apart from
 // OTA credentials. Load never fails: a missing or invalid record restores its default.
 DisplaySettings loadDisplaySettings();
-// Writes only the settings that differ from storage.
-bool storeDisplaySettings(const DisplaySettings& settings);
+// Persist each dirty byte independently. Reconcile successful writes separately.
+SettingsSaveResult storeDisplaySettings(const DisplaySettings& settings);
+
+constexpr char DISPLAY_LEVEL_KEY[] = "level";
+constexpr char DISPLAY_COLOR_KEY[] = "color";
+
+template<class Put>
+SettingsSaveResult writeDirtyDisplaySettings(const DisplaySettings& settings, Put put) {
+    SettingsSaveResult result{SaveOutcome::Skipped, SaveOutcome::Skipped};
+    if (settings.levelUnsaved()) result.level = put(DISPLAY_LEVEL_KEY, settings.level());
+    if (settings.colorUnsaved()) result.color = put(DISPLAY_COLOR_KEY, static_cast<uint8_t>(settings.color()));
+    return result;
+}
 
 #endif

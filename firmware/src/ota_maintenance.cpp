@@ -2,6 +2,8 @@
 // Spec 04: local-only, signed, staged updates. No eFuse/bootloader/partition writes here.
 #include "ota_maintenance.h"
 #include "ota_core.h"
+#include "ota_layout.h"
+#include "ota_startup.h"
 #include "ota_memory.h"
 #include "ota_diagnostics.h"
 #include "ota_credentials.h"
@@ -17,6 +19,8 @@
 #include <esp_http_server.h>
 #include <esp_netif.h>
 #include <esp_ota_ops.h>
+#include <esp_flash_partitions.h>
+#include <esp_spi_flash.h>
 #include <esp_image_format.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
@@ -92,7 +96,8 @@ struct Guard { Guard() { portENTER_CRITICAL(&policyMux); } ~Guard() { portEXIT_C
 httpd_handle_t server = nullptr;
 esp_netif_t* apNetif = nullptr;
 bool wifiInitialized = false, wifiStarted = false, ownEventLoop = false, provisioned = false;
-bool pendingBoot = false;
+bool pendingBoot = false, layoutApproved = false;
+ota::TrialWatchdog trialWatchdog;
 std::atomic<bool> startupOK{false}, confirmationDone{false};
 std::atomic<bool> apStopped{true}, cleanupHealthy{true};
 #ifdef PICKLE_OTA_DIAGNOSTICS
@@ -137,6 +142,59 @@ char stagedBuild[32]{};
 const esp_partition_t* running = nullptr;
 const esp_partition_t* nextPartition = nullptr;
 ota::Slots slots{};
+
+ota::Partition sdkPartition(const esp_partition_t& p)
+{
+    ota::Partition result{{}, uint8_t(p.type), uint8_t(p.subtype), p.address, p.size, p.encrypted ? 1u : 0u};
+    std::memcpy(result.label, p.label, sizeof(result.label));
+    return result;
+}
+
+// Spec 04 §6: check the SDK-validated raw table, including the flags omitted
+// from its public descriptors. Mapping is temporary and does not write flash.
+bool installedLayoutApproved()
+{
+    if (!running || !nextPartition || !ota::approvedSelection(sdkPartition(*running), sdkPartition(*nextPartition),
+                                                               ESP.getFlashChipSize())) return false;
+    constexpr size_t base = ESP_PARTITION_TABLE_OFFSET & ~(SPI_FLASH_MMU_PAGE_SIZE - 1);
+    constexpr size_t offset = ESP_PARTITION_TABLE_OFFSET - base;
+    const void* mapped = nullptr;
+    spi_flash_mmap_handle_t handle;
+    if (spi_flash_mmap(base, offset + ESP_PARTITION_TABLE_MAX_LEN, SPI_FLASH_MMAP_DATA, &mapped, &handle) != ESP_OK)
+        return false;
+    const auto* table = reinterpret_cast<const esp_partition_info_t*>(static_cast<const uint8_t*>(mapped) + offset);
+    int count = 0;
+    bool approved = false;
+    if (esp_partition_table_verify(table, false, &count) == ESP_OK && count == int(ota::APPROVED_COUNT)) {
+        ota::Partition entries[ota::APPROVED_COUNT];
+        for (size_t i = 0; i < ota::APPROVED_COUNT; ++i) {
+            const auto& p = table[i];
+            entries[i] = {{}, p.type, p.subtype, p.pos.offset, p.pos.size, p.flags};
+            std::memcpy(entries[i].label, p.label, sizeof(entries[i].label));
+        }
+        approved = ota::approvedTable(entries, ota::APPROVED_COUNT);
+    }
+    spi_flash_munmap(handle);
+    return approved;
+}
+
+bool runningCanUpdate()
+{
+    // Spec 04 §§6–7: do not erase a fallback while the running slot or its
+    // selection is unverified. UNDEFINED remains the supported USB bootstrap.
+    esp_ota_img_states_t state;
+    return layoutApproved && esp_ota_get_boot_partition() == running &&
+        esp_ota_get_state_partition(running, &state) == ESP_OK &&
+        (state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED);
+}
+
+bool eligibleTrialFallback()
+{
+    esp_ota_img_states_t state;
+    return layoutApproved && esp_ota_get_boot_partition() == running &&
+        esp_ota_get_state_partition(nextPartition, &state) == ESP_OK &&
+        (state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED) && esp_ota_check_rollback_is_possible();
+}
 
 ota::HeapSample sampleHeap()
 {
@@ -230,7 +288,7 @@ public:
     bool begin(const ota::PackageHeader& header) override {
         reason = nullptr; expected = header; markerFound = buildFound = false; markerAt = buildAt = 0;
         std::snprintf(expectedBuild, sizeof(expectedBuild), "PKSCORE-BUILD:%s", header.build);
-        if (!nextPartition || nextPartition == running || !ota::validSlots(slots)) { reason = "unsafe inactive partition"; return false; }
+        if (!runningCanUpdate()) { reason = "running application is not confirmed"; return false; }
         if (!heapAvailable("flash-begin", MIN_HEAP, ota::FLASH_SECTOR_BYTES)) { reason = HEAP_REFUSED; return false; }
         logOtaHeap("before-flash-begin");
         esp_err_t error = esp_ota_begin(nextPartition, OTA_WITH_SEQUENTIAL_WRITES, &handle);
@@ -293,11 +351,7 @@ public:
     }
     bool select() override {
         if (!radioQuiet()) { reason = "BLE control is active"; return false; }
-        esp_ota_img_states_t state;
-        if (esp_ota_get_state_partition(running, &state) != ESP_OK ||
-            (state != ESP_OTA_IMG_VALID && state != ESP_OTA_IMG_UNDEFINED)) {
-            reason = "running application is not confirmed"; return false;
-        }
+        if (!runningCanUpdate()) { reason = "running application is not confirmed"; return false; }
         esp_err_t error = esp_ota_set_boot_partition(nextPartition);
         if (error != ESP_OK) { reason = esp_err_to_name(error); return false; }
         return true;
@@ -495,6 +549,7 @@ esp_err_t uploadHandler(httpd_req_t* req)
 {
     if (!localRequest(req, "/api/upload", true) || !authorize(req, true)) return errorReply(req, 403, "authorization/origin/nonce rejected");
     if (!headerEquals(req, "Content-Type", "application/octet-stream")) return errorReply(req, 400, "raw signed package required");
+    if (!runningCanUpdate()) return errorReply(req, 409, "running application is not confirmed");
     if (req->content_len < sizeof(ota::PackageHeader)+288 || req->content_len > sizeof(ota::PackageHeader)+ota::SLOT_SIZE)
         return errorReply(req, 413, "package outside size limit");
     bool admitted;
@@ -685,29 +740,37 @@ void wifiEvent(void*, esp_event_base_t, int32_t event, void*)
 void ipEvent(void*, esp_event_base_t, int32_t, void*) { markMilestone(StationAddressed); }
 // Spec04 §3: one short active scan in station mode, before the AP exists, picks its channel
 // (ota::quietestChannel). Any failure keeps channel 1.
-uint8_t chooseChannel()
+bool chooseChannel(uint8_t& channel)
 {
-    constexpr uint16_t MAX_RECORDS = 16;
-    uint8_t channel = ota::AP_CHANNELS[0];
+    channel = ota::AP_CHANNELS[0];
     uint16_t heard = 0;
     if (esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK && esp_wifi_start() == ESP_OK) {
-        wifi_scan_config_t scan{};
-        scan.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-        scan.scan_time.active.min = 40; scan.scan_time.active.max = 80;
-        if (esp_wifi_scan_start(&scan, true) == ESP_OK && esp_wifi_scan_get_ap_num(&heard) == ESP_OK) {
-            auto* records = new (std::nothrow) wifi_ap_record_t[MAX_RECORDS];
-            uint16_t taken = MAX_RECORDS;
-            if (records && esp_wifi_scan_get_ap_records(&taken, records) == ESP_OK) {
-                ota::Neighbour seen[MAX_RECORDS];
-                for (uint16_t i = 0; i < taken; ++i) seen[i] = {records[i].primary, records[i].rssi};
-                channel = ota::quietestChannel(seen, taken);
+        const bool cleared = ota::chooseScannedChannel([] {
+            wifi_scan_config_t scan{};
+            scan.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+            scan.scan_time.active.min = 40; scan.scan_time.active.max = 80;
+            return esp_wifi_scan_start(&scan, true) == ESP_OK;
+        }, [](ota::Neighbour* seen, uint16_t& count, uint16_t& total) {
+            if (esp_wifi_scan_get_ap_num(&total) != ESP_OK) return false;
+            auto* records = new (std::nothrow) wifi_ap_record_t[count];
+            if (!records) return false;
+            const uint16_t capacity = count;
+            const bool ok = esp_wifi_scan_get_ap_records(&count, records) == ESP_OK;
+            if (ok && count <= capacity) {
+                for (uint16_t i = 0; i < count; ++i) seen[i] = {records[i].primary, records[i].rssi};
             }
             delete[] records;
-        }
-        esp_wifi_stop();
+            return ok;
+        }, [] {
+            const esp_err_t error = esp_wifi_clear_ap_list();
+            return error == ESP_OK || initRejected("scan-list-clear", error);
+        }, channel, heard);
+        const esp_err_t stopped = esp_wifi_stop();
+        if (stopped != ESP_OK) return initRejected("scan-sta-stop", stopped);
+        if (!cleared) return false;
     }
     Serial.printf("OTA AP channel=%u neighbours=%u\n", channel, heard);
-    return channel;
+    return true;
 }
 bool startNetworking()
 {
@@ -738,7 +801,8 @@ bool startNetworking()
     if (error != ESP_OK) return initRejected("wifi-init", error);
     wifiInitialized = true;
     logOtaHeap("after-wifi-init");
-    const uint8_t channel = chooseChannel();
+    uint8_t channel;
+    if (!chooseChannel(channel)) return false;
     wifi_config_t wifi{};
     std::memcpy(wifi.ap.ssid, credentials.ssid, std::strlen(credentials.ssid));
     std::memcpy(wifi.ap.password, credentials.apPassword, 32);
@@ -888,11 +952,18 @@ void prepareOtaBootValidation()
     running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
     pendingBoot = running && esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
-    if (pendingBoot) {
-        esp_err_t error = esp_task_wdt_init(30, true);
-        if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) { failOtaBootValidation(); return; }
-        if (esp_task_wdt_add(nullptr) != ESP_OK) { failOtaBootValidation(); return; }
-    }
+    nextPartition = running ? esp_ota_get_next_update_partition(running) : nullptr;
+    slots = {running ? running->address : 0, running ? running->size : 0,
+        nextPartition ? nextPartition->address : 0, nextPartition ? nextPartition->size : 0, ESP.getFlashChipSize()};
+    layoutApproved = installedLayoutApproved();
+    if (pendingBoot && !layoutApproved) failOtaBootValidation();
+    if (pendingBoot && !trialWatchdog.arm([] {
+            const esp_err_t result = esp_task_wdt_init(30, true);
+            return result == ESP_OK || initRejected("trial-watchdog-init", result);
+        }, [] {
+            const esp_err_t result = esp_task_wdt_add(nullptr);
+            return result == ESP_OK || initRejected("trial-watchdog-subscribe", result);
+        })) failOtaBootValidation();
     // Exact whole-image digest (including appended image checksum/hash), not app descriptor hash.
     esp_image_metadata_t metadata{};
     const esp_partition_pos_t position = {running ? running->address : 0, running ? running->size : 0};
@@ -912,7 +983,7 @@ void prepareOtaBootValidation()
 #ifdef PICKLE_OTA_ROLLBACK_TEST
     // Spec04 §§7/9: bench fixture only. Reboot without confirming, so the bootloader
     // must retire PENDING_VERIFY as ABORTED. Never deliberately reset a nontrial boot.
-    if (pendingBoot && esp_ota_check_rollback_is_possible()) {
+    if (pendingBoot && eligibleTrialFallback()) {
         Serial.println("OTA BENCH rollback fixture: unconfirmed trial; restarting");
         Serial.flush();
         ESP.restart();
@@ -926,11 +997,33 @@ void failOtaBootValidation()
 {
     startupOK = false;
     Serial.println("OTA startup self-check failed; maintenance disabled");
-    if (pendingBoot) {
-        Serial.println("OTA pending application failed; requesting previous valid image");
-        esp_err_t error = esp_ota_mark_app_invalid_rollback_and_reboot();
-        Serial.printf("OTA rollback returned %s; waiting for pending-boot watchdog\n", esp_err_to_name(error));
+    if (!pendingBoot || confirmationDone.load()) return;
+    { Guard lock; policy.close(); sessionAuth.clear(); }
+    const bool watchArmed = trialWatchdog.armed() && esp_task_wdt_status(nullptr) == ESP_OK;
+    const auto outcome = ota::failTrial(pendingBoot, layoutApproved, watchArmed, eligibleTrialFallback, [] {
+        Serial.println("OTA pending application failed; requesting eligible previous image");
+        Serial.flush();
+        const esp_err_t error = esp_ota_mark_app_invalid_rollback_and_reboot();
+        Serial.printf("OTA rollback returned %s\n", esp_err_to_name(error));
+    });
+    if (outcome == ota::TrialFailure::WaitForWatchdog) {
+        Serial.println("OTA eligible fallback still present; awaiting armed trial watchdog");
         while (true) delay(1000);
+    }
+    // Spec 04 §7: without proved recovery, hold this trial unconfirmed rather
+    // than repeatedly booting or letting our watchdog force an unknown choice.
+    if (esp_task_wdt_status(nullptr) == ESP_OK) {
+        const esp_err_t removed = esp_task_wdt_delete(nullptr);
+        if (removed != ESP_OK) Serial.printf("OTA trial watchdog removal failed: %s\n", esp_err_to_name(removed));
+    }
+    trialWatchdog.disarmed();
+    Serial.println("OTA SERVICE REQUIRED: trial unconfirmed; no verified automatic recovery. Follow Mode B isolation.");
+    if (!networkStopping.load() && (server || wifiInitialized || apNetif)) requestNetworkStop();
+    while (true) {
+        // If removal failed, keep servicing our subscription to avoid an
+        // intentional watchdog reset into unverified flash metadata.
+        if (esp_task_wdt_status(nullptr) == ESP_OK) esp_task_wdt_reset();
+        delay(1000);
     }
 }
 bool startOtaMaintenance()
@@ -938,13 +1031,11 @@ bool startOtaMaintenance()
     ota::diag::startOwnership();
     const ota::diag::Budget budget("maintenance-startup");
     activityAtBoot = bleActivityCount();
-    nextPartition = esp_ota_get_next_update_partition(nullptr);
-    slots = { running ? running->address : 0, running ? running->size : 0,
-        nextPartition ? nextPartition->address : 0, nextPartition ? nextPartition->size : 0, ESP.getFlashChipSize() };
-    if (!imageSha256[0] || !ota::validSlots(slots) || !running || !nextPartition || running->type != ESP_PARTITION_TYPE_APP ||
-        nextPartition->type != ESP_PARTITION_TYPE_APP ||
-        !esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr)) {
+    if (!layoutApproved) {
         Serial.println("OTA disabled: partition mismatch; explicit authorized USB migration required"); return false;
+    }
+    if (!imageSha256[0] || esp_ota_get_boot_partition() != running) {
+        Serial.println("OTA disabled: running image or boot selection could not be verified"); return false;
     }
     Preferences storage;
     if (storage.begin("pksmaint", true)) {
@@ -965,6 +1056,7 @@ bool startOtaMaintenance()
 }
 void pollOtaMaintenance()
 {
+    if (!layoutApproved) return; // no provisioning or AP on unsupported geometry
     pollProvisioning();
     reportMilestones();
     // Spec04 §8: only the loop starts AP, after authenticated disconnect, no pending scoring or cleanup.
@@ -1042,16 +1134,26 @@ void pollOtaMaintenance()
     }
 #endif
     if (startupOK) {
-        if (pendingBoot && !confirmationDone) esp_task_wdt_reset();
+        if (pendingBoot && !confirmationDone &&
+            (!trialWatchdog.armed() || esp_task_wdt_reset() != ESP_OK)) failOtaBootValidation();
         ++healthyLoops;
     }
-    if (pendingBoot && !confirmationDone && startupOK && healthyLoops >= 100 && ota::elapsed(millis(), readyAt, 5000)) {
+    if (ota::confirmationDue(pendingBoot && !confirmationDone, trialWatchdog.armed(), startupOK, healthyLoops,
+                             millis(), readyAt)) {
         const ota::diag::Budget budget("boot-confirmation");
-        if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) { failOtaBootValidation(); return; }
-        confirmationDone = true; esp_task_wdt_delete(nullptr);
-        esp_task_wdt_init(CONFIG_ESP_TASK_WDT_TIMEOUT_S, true);
+        if (esp_ota_get_boot_partition() != running || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+            failOtaBootValidation();
+            return;
+        }
+        confirmationDone = true;
+        const esp_err_t removed = esp_task_wdt_delete(nullptr);
+        if (removed == ESP_OK) trialWatchdog.disarmed();
+        else Serial.printf("OTA confirmed; trial watchdog removal failed: %s\n", esp_err_to_name(removed));
+        const esp_err_t reset = esp_task_wdt_init(CONFIG_ESP_TASK_WDT_TIMEOUT_S, true);
+        if (reset != ESP_OK) Serial.printf("OTA watchdog settings restore failed: %s\n", esp_err_to_name(reset));
         Serial.printf("OTA boot confirmed build=%s heap=%u min_heap=%u\n", buildId(), ESP.getFreeHeap(), ESP.getMinFreeHeap());
         logOtaHeap("boot-confirmed");
     }
+    if (confirmationDone && trialWatchdog.armed()) esp_task_wdt_reset(); // removal failed; preserve play
 }
 #endif
